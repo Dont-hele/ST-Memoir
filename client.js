@@ -1,10 +1,30 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.6',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.7',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
 let cache={},timer,view='overview',generation=0,pageId=0
-const messages=()=>ctx().chat.filter(m=>!m.is_system&&typeof m.mes==='string'&&m.mes.trim())
+const messages=()=>ctx().chat
+// SillyTavern also uses is_system for ordinary messages hidden by /hide.
+function sourceOf(m){
+ if(typeof m.mes!=='string'||!m.mes.trim()||Array.isArray(m.extra?.tool_invocations))return 'skip'
+ const t=m.extra?.type
+ if(t==='comment')return 'comment'
+ if(t==='narrator')return 'ai'
+ if(m.name==='SillyTavern System'||['help','welcome','empty','generic','slash_commands','formatting','hotkeys','macros','welcome_prompt','assistant_note','assistant_message'].includes(t))return 'system'
+ return m.is_user?'user':'ai'
+}
+const sourceCode={user:'u',ai:'a',system:'s',comment:'c',skip:'x'}
+const defaultPolicy={user:true,ai:true}
+function selected(m,policy=defaultPolicy,query=false){
+ const source=sourceOf(m)
+ if(query&&m.is_system&&['ai','user'].includes(source))return false
+ return !!policy[source]
+}
+function asInput(m,floor){
+ const source=sourceOf(m)
+ return {floor,source,name:m.name,text:m.mes,speaker:source==='user'?'user':'ai'}
+}
 function identity(){
  const c=ctx(),name=c.getCurrentChatId()
  if(!name)throw Error('请先打开聊天')
@@ -17,7 +37,7 @@ async function rpc(action,args={}){
  const res=await fetch('/api/plugins/st-memoir/rpc',{method:'POST',headers:ctx().getRequestHeaders(),body:JSON.stringify({...args,action})})
  if(res.status===404)throw Error('未连接后端。请在 plugins 安装 ST-Memoir-Server 并启用服务端插件后重启酒馆。')
  const r=await res.json()
- if(!res.ok)throw Error(r.error||'操作失败')
+ if(!res.ok)throw Error(action==='syncNative'&&r.error==='未知请求'?'请更新拾忆后端并重启酒馆':r.error||'操作失败')
  return r
 }
 const memo=new WeakMap()
@@ -32,7 +52,19 @@ function fingerprint(m){
 async function sync(){
  const id=identity(),ms=messages()
  if(!ms.length)throw Error('聊天暂无有效楼层，请等待加载完成或先发送消息')
- const state=await rpc('sync',{...id,hashes:ms.map(fingerprint)})
+ const legacyFloors=[],codes=[],hashes=[]
+ let hidden=0
+ for(const [i,m] of ms.entries()){
+  const source=sourceOf(m)
+  if(!m.is_system&&typeof m.mes==='string'&&m.mes.trim())legacyFloors.push(i)
+  if(m.is_system&&['ai','user'].includes(source))hidden++
+  hashes.push(fingerprint(m));codes.push(sourceCode[source])
+ }
+ const state=await rpc('syncNative',{...id,native:true,legacyFloors,hashes,sources:codes.join('')})
+ if(state.first!==0)throw Error('请同步更新拾忆前端和后端')
+ state.hidden=hidden
+ state.hashes=hashes
+ state.sources=codes
  if(!same(id.chat))throw Error('聊天已切换，请重新打开')
  return {...id,...state}
 }
@@ -54,16 +86,21 @@ async function start(state,kind,end,scheduled=false,redoStart=null){
  const {chat,revision,scope}=state
  if(!same(chat))throw Error('聊天已切换')
  const first=redoStart??state.until[kind]+1
- const lo=Math.max(1,first-(kind==='table'?5:0))
- const slice=messages().slice(lo-1,end).map((m,i)=>({floor:lo+i,name:m.name,text:m.mes,speaker:m.is_user?'user':'ai'}))
- const r=await rpc('start',{chat,scope,kind,revision,start:first,end,scheduled,...(redoStart==null?{}:{redo:true}),messages:slice})
+ const lo=Math.max(0,first-(kind==='table'?5:0)),slice=[]
+ const ms=messages()
+ for(let floor=lo;floor<=end;floor++){
+  const m=ms[floor]
+  if(!m||state.hashes[floor]!==fingerprint(m)||sourceCode[sourceOf(m)]!==state.sources[floor])throw Error('消息已变化，请刷新')
+  if(selected(m,state.policies?.[kind]))slice.push(asInput(m,floor))
+ }
+ const r=await rpc('start',{chat,scope,kind,revision,rulesVersion:state.rulesVersion,start:first,end,scheduled,...(redoStart==null?{}:{redo:true}),messages:slice})
  if(r.prompt)void viaST(chat,r)
  return r.id
 }
 const kinds=['table','small']
 let entryTimer,entryEpoch=0,checking=false,question=null,deferred=null
 function delayAuto(){
- return checking||!!question||(deferred&&same(deferred.chat)&&messages().length<=deferred.len)
+ return checking||!!question||(deferred&&same(deferred.chat)&&messages().length-1<=deferred.len)
 }
 function enterChat(){
  clearTimeout(entryTimer);clearTimeout(autoTimer)
@@ -94,7 +131,7 @@ function askRun(s,config,onEntry=false){
  dialog.id='st-memoir-ask'
  dialog.setAttribute('aria-label','拾忆 · 立即总结')
  const total=due.reduce((n,k)=>n+s.plan[k].count,0)
- dialog.append(make('small','','拾忆　·　当前聊天 '+s.len+' 楼'))
+ dialog.append(make('small','','拾忆　·　酒馆末楼 #'+s.len))
  dialog.append(make('h3','',total?'有 '+total+' 批记忆待处理':'当前没有到期任务'))
  const limits={}
  for(const k of due){
@@ -114,7 +151,7 @@ function askRun(s,config,onEntry=false){
  dialog.oncancel=e=>{e.preventDefault();later()}
  dialog.onclose=()=>{if(question===dialog)question=null;dialog.remove()}
  if(total){
-  dialog.append(make('small','','只处理到期批次，顺延楼层保留。将向已绑定的模型发送素材，可能产生费用。'))
+  dialog.append(make('small','','只处理到期范围，含酒馆已隐藏的剧情。按正则页的来源设置发送给绑定模型，可能产生费用。'))
   controls.append(button('稍后',later),button('立即总结',()=>{
    if(!same(s.chat)){close();return}
    if(ctx().isGenerating?.()){dialog.querySelector('h3').textContent='请等待本轮生成结束';return}
@@ -200,11 +237,11 @@ function keepCount(m){
 }
 function retained(state,length,keep){
  const cursor=state.until.small
- const covered=state.covered??(cursor?[[1,cursor]]:[])
+ const covered=state.covered??(cursor>=0?[[0,cursor]]:[])
  const hide=[],bridge=[],missing=[]
- let next=1
+ let next=0
  for(const [lo,hi] of covered){
-  if(!Number.isInteger(lo)||!Number.isInteger(hi)||lo<next||lo>hi||hi>length||hi>cursor)return {hide:[],bridge:[],missing:[[1,length]]}
+  if(!Number.isInteger(lo)||!Number.isInteger(hi)||lo<next||lo>hi||hi>length||hi>cursor)return {hide:[],bridge:[],missing:[[0,length]]}
   if(lo>next)missing.push([next,lo-1])
   next=hi+1
  }
@@ -231,9 +268,12 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
  try{
   const s=await sync(), c=ctx()
   const available=messages().slice(0,type==='swipe'?-1:undefined)
-  if(type==='swipe'&&Object.values(s.until).some(x=>x>available.length))return
-  const batch=available.slice(-3).map(m=>({name:m.name,text:m.mes,speaker:m.is_user?'user':'ai'}))
-  const cleaned=s.cleanQuery?(await rpc('cleanQuery',{scope:s.scope,messages:batch})).messages:batch
+  if(type==='swipe'&&Object.values(s.until).some(x=>x>=available.length))return
+  const batch=[]
+  for(let i=available.length-1;i>=0&&batch.length<3;i--){
+   if(selected(available[i],s.policies?.query,true))batch.unshift(asInput(available[i],i))
+  }
+  const cleaned=s.cleanQuery?(await rpc('cleanQuery',{scope:s.scope,rulesVersion:s.rulesVersion,messages:batch})).messages:batch
   if(!same(s.chat)||id!==generation)return
   const q=cleaned.filter(m=>m.text.trim()).map(m=>m.name+' '+m.text).join('\n')
   if(!q)return
@@ -242,12 +282,22 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
   if(!same(s.chat)||id!==generation)return
   cache={chat:s.chat,...r}
   if(r.warning)globalThis.toastr?.warning(r.warning,'拾忆')
-  if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>0){
-   const {hide}=retained(r,available.length,keepCount(c.chatMetadata))
+  if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>=0){
+   const {hide}=retained(r,available.length-1,keepCount(c.chatMetadata))
    if(!hide.length)return
-   const cutoff=hide[0][1]
-   const valid=available.slice(0,cutoff).every((m,i)=>core[i]&&!core[i].is_system&&(core[i].original_mes??core[i].mes)===m.mes)
-   if(valid)for(const [lo,hi] of hide)core.splice(lo-1,hi-lo+1)
+   // The interceptor sees only visible messages. Match the entire visible
+   // sequence before removing anything, preserving tools and injections.
+   const visible=[],indexes=[]
+   for(let i=0;i<available.length;i++)if(!available[i].is_system)visible.push(i)
+   for(let i=0;i<core.length;i++)if(!core[i].is_system)indexes.push(i)
+   if(visible.length!==indexes.length)return
+   const remove=new Set()
+   for(const [lo,hi] of hide)for(let i=lo;i<=hi;i++)remove.add(i)
+   for(let i=0;i<visible.length;i++){
+    const m=available[visible[i]],item=core[indexes[i]]
+    if((item.original_mes??item.mes)!==m.mes||item.name!==m.name||!!item.is_user!==!!m.is_user||fingerprint(m)!==s.hashes[visible[i]])return
+   }
+   for(let i=visible.length-1;i>=0;i--)if(remove.has(visible[i]))core.splice(indexes[i],1)
   }
  }catch(e){notify(e)}
 }
@@ -354,11 +404,11 @@ function fold(parent,title,copy){
  return d
 }
 function progressEditor(task,s){
- const editor=fold(task,'校正进度','填写该任务最后处理到的楼号，填 0 从头开始。回退时整批重做，向前跳过的楼层不会生成记忆。')
+ const editor=fold(task,'校正进度','填写已处理到的酒馆楼号，填 -1 从开场白 #0 重新开始。回退时整批重做，向前跳过的楼层不会生成记忆。')
  const base={chat:s.chat,revision:s.revision,until:s.until,len:s.len}
- const kind=input(editor,'调整任务','small','select',kinds.map(k=>[k,jobNames[k]+' · 第 '+s.until[k]+' 楼']))
+ const kind=input(editor,'调整任务','small','select',kinds.map(k=>[k,jobNames[k]+' · '+(s.until[k]<0?'尚未处理':'#'+s.until[k])]))
  const target=input(editor,'处理到第几楼（含）',s.until.small,'number')
- target.inputMode='numeric';target.min=0;target.max=s.len;target.step=1
+ target.inputMode='numeric';target.min=-1;target.max=s.len;target.step=1
  const note=make('p')
  const change=async(action,args={})=>{
   if(!same(s.chat)||active.has(s.chat)||ctx().isGenerating?.())throw Error('请在当前聊天空闲时调整进度')
@@ -372,13 +422,14 @@ function progressEditor(task,s){
  const save=button('预览调整',async()=>{
   try{
    const k=kind.value,n=+target.value
-   if(!target.value||!Number.isInteger(n)||n<0||n>s.len)throw Error('请填写 0 到 '+s.len+' 之间的整数')
+   if(!target.value||!Number.isInteger(n)||n< -1||n>s.len)throw Error('请填写 -1 到 '+s.len+' 之间的整数')
    const args={kind:k,target:n}
    const p=await change('previewProgress',args)
    if(!same(s.chat)||k!==kind.value||n!==+target.value||!editor.open)return
    const details=[]
    if(p.target!==n)details.push('第 '+n+' 楼位于一批中间，这一批需要完整重做。')
-   details.push(jobNames[k]+'进度将从第 '+p.from+' 楼改到第 '+p.target+' 楼。')
+   const toText=n=>n<0?'尚未处理':'#'+n
+   details.push(jobNames[k]+'进度将从「'+toText(p.from)+'」改到「'+toText(p.target)+'」。')
    if(p.target<s.len)details.push('下次从第 '+(p.target+1)+' 楼开始。')
    if(p.skip)details.push('第 '+p.skip[0]+'–'+p.skip[1]+' 楼将跳过本任务。'+(k==='small'?'这段原文不会隐藏。':''))
    for(const type of kinds)if(p.effects[type])details.push('移出'+jobNames[type]+' '+p.effects[type]+' 批。')
@@ -425,7 +476,7 @@ function scheduleEditor(task,config,s,titles){
     sample.textContent='周期填 1–2000 的整数，顺延填非负整数'
     return false
    }
-   const end=(Math.floor(s.until[k]/p)+1)*p
+   const end=(Math.floor(Math.max(0,s.until[k])/p)+1)*p
    sample.textContent='第 '+[end+d,end+p+d,end+2*p+d].join('、')+' 楼触发 · 下批 '+(s.until[k]+1)+'–'+end+' 楼'
    return true
   }
@@ -450,7 +501,9 @@ function scheduleEditor(task,config,s,titles){
 }
 function overview(s,m,config,ver){
  const {chat}=s
- const cover=card(main,'当前聊天　·　'+s.len+' 楼')
+ const cover=card(main,'酒馆末楼 #'+s.len+'　·　共 '+(s.len+1)+' 条')
+ const count=k=>messages().filter(m=>selected(m,s.policies?.[k])).length
+ cover.append(make('p','','小总结可用 '+count('small')+' 条 · 填表可用 '+count('table')+' 条'+(s.hidden?'\n酒馆已隐藏的剧情共 '+s.hidden+' 条，按来源设置处理。':'')))
  cover.className='mm-cover'
  const counts=make('div','counts')
  s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','追踪中'][i]);b.prepend(make('b','',v));counts.append(b)})
@@ -478,7 +531,7 @@ function overview(s,m,config,ver){
   return el
  }
  toggle('memoirOn','启用召回','生成前检索相关往事，最多 25 个事件')
- const hide=toggle('memoirHide','隐藏已总结原文','启用召回后生效，未总结正文始终保留','请先确认已开启召回，并在世界书或预设中加入记忆宏。只从生成请求中隐藏已总结的旧楼层。')
+ const hide=toggle('memoirHide','隐藏已总结原文','启用召回后生效，未总结正文不额外隐藏','请先确认已开启召回，并在世界书或预设中加入记忆宏。只从生成请求中隐藏已总结的旧楼层。')
  const keepBox=make('div','mm-keep')
  const keep=input(keepBox,'保留已总结正文（楼）',keepCount(m),'number')
  keep.min=0;keep.step=1;keep.inputMode='numeric'
@@ -491,11 +544,11 @@ function overview(s,m,config,ver){
    return false
   }
   const {hide,bridge,missing}=retained(s,s.len,n)
-  const ranges=rows=>rows.map(([a,b])=>a===b?'第 '+a+' 楼':'第 '+a+'–'+b+' 楼').join('、')
+  const ranges=rows=>rows.length>4?'共 '+rows.reduce((n,[lo,hi])=>n+hi-lo+1,0)+' 条':rows.map(([a,b])=>rangeLabel(a,b)).join('、')
   const parts=[]
   if(!n)parts.push('衔接关闭')
   if(bridge.length)parts.push('衔接'+ranges(bridge))
-  if(missing.length)parts.push('未总结'+ranges(missing)+'全部保留')
+  if(missing.length)parts.push('未总结'+ranges(missing)+'，不额外隐藏')
   if(hide.length&&!bridge.length&&!missing.length)parts.push('全部正文均已总结，将全部隐藏')
   info.textContent=parts.join(' · ')
   return true
@@ -517,7 +570,7 @@ function overview(s,m,config,ver){
   if(toggleHide(next)===false)return false
   keepBox.hidden=!next
  }
- toggle('memoirAuto','自动维护','自动填表、总结并补齐到期批次，可能产生费用','将从已保存的进度开始补齐历史，给配置的模型发送聊天素材，可能产生费用。继续？')
+ toggle('memoirAuto','自动维护','自动填表、总结并补齐到期批次，可能产生费用','将从已保存的进度开始补齐历史，按来源设置发送聊天素材（含酒馆已隐藏的剧情），可能产生费用。继续？')
  const opts=fold(f,'注入宏与召回关键词','将以下两个宏各放进世界书或预设一次。')
  opts.append(make('pre','','{{memory_table}}\n{{memory_recall}}'))
  const re=input(opts,'补充关键词正则 · 读取捕获组，留空关闭',m.memoirPattern)
@@ -556,7 +609,7 @@ function overview(s,m,config,ver){
   }
   desc.append(make('b','',titles[k]))
   if(!vec){
-   const label=s.until[k]?'进度至第 '+s.until[k]+' 楼':'尚未处理'
+   const label=s.until[k]>=0?'进度至第 '+s.until[k]+' 楼':'尚未处理'
    desc.append(make('small','mm-progress',label))
   }
   desc.append(make('small','',info))
@@ -573,7 +626,7 @@ function overview(s,m,config,ver){
   const line=make('div','mm-job')
   line.append(icon(k),desc,btn);task.append(line)
  }
- if(s.fork!=null)task.append(make('p','','分支已复制前 '+s.fork+' 楼有效批次'))
+ if(s.fork!=null)task.append(make('p','','分支已复制前 '+s.fork+' 条共有消息内的有效批次'))
  main.append(make('div','mm-version','前端 '+VERSION+'　·　后端 '+ver))
 }
 
@@ -992,7 +1045,7 @@ async function rulesPanel(epoch){
  const group=input(intro,'正在编辑',scope?'local':'global','select',legacy())
  const activePreset=()=>draft.presets.find(p=>p.id===group.value)
  const nameArea=make('div','mm-name')
- fold(assignment,'如何分配预设','选择命名预设时，该任务只跑所选规则。选择原有规则时，按每条规则开启的环节执行全局和角色卡规则。所有命名预设在当前酒馆用户内共享，角色卡可单独分配。')
+ fold(assignment,'如何分配预设','用户消息默认跟随任务，可单独分配预设。预设内仍需开启对应的消息来源。独立通知和注释放行后按 AI 规则清洗，正文内的标记用正则排除。选择原有规则时，按每条规则开启的环节执行全局和角色卡规则。所有命名预设在当前酒馆用户内共享，角色卡可单独分配。')
  function refresh(id=group.value){
   group.replaceChildren()
   for(const [key,label] of [...legacy(),...draft.presets.map(p=>[p.id,p.name])])group.add(new Option(label,key))
@@ -1025,19 +1078,48 @@ async function rulesPanel(epoch){
   const selected=local?draft.localBindings:draft.bindings
   const named=draft.presets.map(p=>[p.id,p.name])
   const options=[['legacy','原有规则'],['off','不清洗'],...named]
-  for(const [key,title] of stages){
-   const inherit=options.find(x=>x[0]===draft.bindings[key])?.[1]||'原有规则'
-   const choices=local?[['','跟随全局 · '+inherit],...options]:options
-   const select=input(bindList,title,selected[key]||(local?'':'legacy'),'select',choices)
+  function choose(parent,key,label,items,fallback){
+   const inherit=items.find(x=>x[0]===draft.bindings[key])?.[1]||items.find(x=>x[0]===fallback)?.[1]
+   const choices=local?[['','跟随全局 · '+inherit],...items]:items
+   const select=input(parent,label,selected[key]||(local?'':fallback),'select',choices)
    select.onchange=()=>{
     if(select.value)selected[key]=select.value
     else delete selected[key]
-    stage.value=key;preview.value='actual'
+    stage.value=key.split(':').at(-1);preview.value='actual'
+    if(key.startsWith('user:'))speaker.value='user'
     changed()
    }
+   return select
   }
+  function flag(parent,key,label,update){
+   const value=selected[key]??draft.bindings[key]??false
+   const sw=switchRow(parent,label,value)
+   sw.onToggle=next=>{
+    selected[key]=next
+    stage.value=key.split(':').at(-1);preview.value='actual'
+    if(key.startsWith('omit:'))speaker.value='user'
+    update?.(next);changed()
+    if(local&&reset)reset.hidden=false
+   }
+   const reset=local?button('恢复跟随全局 · '+label,()=>{delete selected[key];bindings();changed()}):null
+   if(reset){reset.hidden=selected[key]==null;parent.append(reset)}
+   return value
+  }
+  for(const [key,title] of stages){
+   if(key==='output'){choose(bindList,key,title,options,'legacy');continue}
+   const box=make('div','mm-sources')
+   const lead=make('b','',title)
+   box.append(lead);bindList.append(box)
+   choose(box,key,'任务预设',options,'legacy')
+   const user=choose(box,'user:'+key,'用户预设',[['follow','跟随任务'],...options],'follow')
+   user.disabled=flag(box,'omit:'+key,'排除用户消息',v=>{user.disabled=v})
+   const extra=fold(box,'系统通知与注释','默认跳过。放行后，这些消息可能发送到配置的模型。')
+   flag(extra,'system:'+key,'纳入系统通知')
+   flag(extra,'comment:'+key,'纳入独立注释')
+  }
+
  }
- function createPreset(copy){
+ function createPreset(copy,forUser=false){
   const rules=copy?JSON.parse(JSON.stringify(current())):[]
   for(const r of rules){
    r.stages=stages.map(x=>x[0])
@@ -1045,14 +1127,17 @@ async function rulesPanel(epoch){
   }
   const id='p'+Date.now().toString(36)+Math.random().toString(36).slice(2,8)
   let n=1
-  while(draft.presets.some(p=>p.name==='预设 '+n))n++
-  draft.presets.push({id,name:'预设 '+n,rules})
+  const userOnly=forUser||(copy&&!!activePreset()?.userOnly)
+  const prefix=userOnly?'用户预设 ':'预设 '
+  while(draft.presets.some(p=>p.name===prefix+n))n++
+  draft.presets.push({id,name:prefix+n,rules,userOnly})
+  if(userOnly)speaker.value='user'
   preview.value='edited';refresh(id);changed()
   nameArea.querySelector('input')?.select()
  }
  target.onchange=bindings
  intro.append(nameArea)
- row(intro,button('＋ 新建预设',()=>createPreset(false)),button('复制为预设',()=>createPreset(true)))
+ row(intro,button('＋ 新建预设',()=>createPreset(false)),button('＋ 用户预设',()=>createPreset(false,true)),button('复制为预设',()=>createPreset(true)))
  const status=make('p')
  const list=make('div','rule-list')
  const editor=card(main,'清洗规则')
@@ -1072,10 +1157,16 @@ async function rulesPanel(epoch){
   clearTimeout(delay)
   speaker.disabled=stage.value==='output'
   try{
-   const picked=draft.localBindings[stage.value]||draft.bindings[stage.value]||'legacy'
-   const use=preview.value==='edited'?(activePreset()?group.value:'legacy'):picked
-   const out=await rpc('testRules',{...draft,localBindings:{...draft.localBindings,[stage.value]:use},stage:stage.value,speaker:speaker.value,text:sample.value})
+   const key=stage.value,flags={...draft.bindings,...draft.localBindings}
+   const user=speaker.value==='user'&&key!=='output'
+   const own=user&&flags['user:'+key]
+   const picked=own&&own!=='follow'?own:flags[key]||'legacy'
+   const edited=preview.value==='edited'
+   const use=edited?(activePreset()?group.value:'legacy'):picked
+   const localBindings=edited?{...draft.localBindings,[key]:use,['user:'+key]:'follow',['omit:'+key]:false}:draft.localBindings
+   const out=await rpc('testRules',{...draft,localBindings,stage:key,speaker:speaker.value,text:sample.value})
    if(id!==seq||epoch!==pageId)return
+   if(out.excluded){result.textContent='（已排除）';report.textContent='此任务不接收用户消息';trace.textContent='';return}
    result.textContent=out.text||'（空）'
    report.textContent=(draft.presets.find(p=>p.id===use)?.name||(use==='off'?'不清洗':'原有规则'))+' · '+sample.value.length+' → '+out.text.length+' 字符'
    if(!out.text.trim())report.textContent+=stage.value==='query'?' · 此楼不参与召回查询':' · 此结果会暂停提交'
@@ -1090,6 +1181,7 @@ async function rulesPanel(epoch){
  const fresh=()=>({name:'新规则',pattern:'',flags:'g',replacement:'',mode:'remove',enabled:true,sources:['ai'],stages:['table','small','query']})
  function add(template={}){
   const rule={...fresh(),...template}
+  if(activePreset()?.userOnly)rule.sources=['user']
   if(activePreset())rule.stages=stages.map(x=>x[0])
   current().push(rule);render(rule);changed()
  }
@@ -1198,7 +1290,7 @@ async function rulesPanel(epoch){
  row(editor,button('导入到本组',()=>picker.click()),button('导出本组',()=>download({format:'memoir-rules-1',rules:current()},'Memoir-Rules')))
  sample.oninput=schedule;stage.onchange=speaker.onchange=test
  row(lab,button('试跑草稿',test),button('读取所选来源最近一楼',()=>{
-  const m=messages().filter(x=>!!x.is_user===(speaker.value==='user')).at(-1)
+  const m=messages().filter(x=>sourceOf(x)===speaker.value&&!x.is_system).at(-1)
   if(!m)throw Error('没有对应的聊天消息')
   sample.value=m.mes;return test()
  }))
