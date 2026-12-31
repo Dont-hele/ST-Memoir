@@ -490,3 +490,39 @@ test('connection test and SillyTavern preserve message order and roles, omitting
  await env.viaST('c:A/',{profile:'p',prompt:'flat',messages:selected,stream:false,id:'job'})
  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{role:'system',content:'规则'},{role:'user',content:'提问'},{role:'assistant',content:'示例'}])
 })
+
+test('a new preset waits for a click and reveals models without a second disclosure',async()=>{
+ const {env,requests}=fixture()
+ const main=vm.runInNewContext('main',env)
+ const all=el=>[el,...(el.children||[]).flatMap(all)]
+ const find=text=>all(main).find(el=>el.textContent===text&&el.type==='button')
+ env.document.createElement=()=>Object.assign(new Element(),{
+  isConnected:true,contains(el){return all(this).includes(el)},
+  addEventListener(){},querySelectorAll(){return []}
+ })
+ const fetch=env.fetch
+ env.fetch=async(...args)=>{
+  const res=await fetch(...args)
+  if(requests.at(-1).action==='models')res.json=async()=>({models:['model-1','model-2']})
+  return res
+ }
+ const cfg={sites:[{id:'s',name:'Test',url:'https://example.test/v1',kind:'openai',models:['cached']}],profiles:[]}
+ await env.sitePanel(cfg,true,[],0)
+ await find('模型预设').onclick()
+ await find('＋ 新建预设').onclick()
+ const pulls=()=>requests.filter(x=>x.action==='models').length
+ const panel=all(main).find(el=>el.className==='mm-model-panel')
+ assert.equal(pulls(),0)
+ assert.equal(panel.hidden,true)
+ assert.ok(!all(main).some(el=>el.textContent==='选择模型'))
+ await find('拉取模型').onclick()
+ assert.equal(pulls(),1)
+ assert.equal(panel.hidden,false)
+ await find('model-2').onclick()
+ assert.equal(cfg.profiles[0].model,'model-2')
+ assert.equal(panel.hidden,true)
+ assert.equal(pulls(),1)
+ await find('拉取模型').onclick()
+ assert.equal(panel.hidden,false)
+ assert.equal(pulls(),2)
+})

@@ -1,6 +1,6 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.11',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver===VERSION
+const VERSION='0.1.0-alpha.11.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -1984,7 +1984,7 @@ async function sitePanel(c,admin,scopes,epoch){
   c.profiles.unshift(p);draft.open=p.id;dirty(p.id);draw('profiles')
  }
  function presets(){
-  const root=card(box,'模型预设','选择已保存的站点后自动拉取模型，点星标保存收藏。测试使用已保存的预设，可能计费。')
+  const root=card(box,'模型预设','选好站点后，点「拉取模型」查看列表，或直接填写模型 ID。点星标保存收藏。测试使用已保存的预设，可能计费。')
   root.append(button('＋ 新建预设',createPreset,true))
   const lists=new Map()
   function modelPicker(sub,p,selected,el){
@@ -1992,12 +1992,12 @@ async function sitePanel(c,admin,scopes,epoch){
    model.placeholder='从列表选择或手动输入'
    const protocol=p.followProtocol&&p.kind!=='embed'?selected.kind:p.kind
    const standard=(protocol==='embed'?'openai':protocol)===selected.kind
-   let models=standard?selected.models||[]:[]
-   const pull=button('拉取模型',()=>load(true)),hint=make('p')
+   let models=[]
+   const pull=button('拉取模型',load),hint=make('p'),picker=make('div','mm-model-panel')
    hint.setAttribute('role','status')
+   picker.hidden=true
    row(sub,pull)
-   sub.append(hint)
-   const picker=fold(sub,'选择模型')
+   sub.append(hint,picker)
    const q=input(picker,'搜索模型','','search')
    const list=make('div','mm-models');picker.append(list)
    const live=()=>epoch===pageId&&sub.contains(picker)&&el.isConnected
@@ -2014,7 +2014,6 @@ async function sitePanel(c,admin,scopes,epoch){
    }
    function filter(){
     list.replaceChildren()
-    picker.hidden=!models.length
     const fav=new Set(selected.favorites)
     const rank=x=>fav.has(x)?0:p.kind==='embed'&&/embed|bge|e5-/i.test(x)?1:2
     const text=q.value.trim().toLowerCase()
@@ -2025,7 +2024,7 @@ async function sitePanel(c,admin,scopes,epoch){
       const marked=fav.has(id)
       const toggle=button(marked?'★':'☆',()=>star(id,!marked))
       toggle.setAttribute('aria-label',(marked?'取消收藏 ':'收藏 ')+id)
-      const pick=button(id,()=>{model.value=p.model=id;dirty(p.id);picker.open=false})
+      const pick=button(id,()=>{model.value=p.model=id;dirty(p.id);picker.hidden=true;hint.textContent=''})
       pick.setAttribute('aria-pressed',String(p.model===id))
       row(list,toggle,pick)
       shown++
@@ -2040,12 +2039,10 @@ async function sitePanel(c,admin,scopes,epoch){
     list.scrollTop=0
    }
    q.oninput=e=>{e.stopPropagation();filter()}
-   picker.ontoggle=()=>{if(picker.open)filter()}
-   lists.set(p.id,()=>{if(picker.open)filter()})
-   let loading=false
-   async function load(expand){
-    if(!live()||loading)return
-    loading=true;pull.disabled=true;pull.textContent='正在拉取…'
+   lists.set(p.id,()=>{if(!picker.hidden)filter()})
+   async function load(){
+    if(!live())return
+    pull.textContent='正在拉取…'
     hint.textContent='正在拉取模型…'
     try{
      const result=await presetModels(selected,protocol)
@@ -2057,25 +2054,13 @@ async function sitePanel(c,admin,scopes,epoch){
       if(local&&!draft.changes.has(local.id))local.models=models
      }
      hint.textContent='已拉取 '+models.length+' 个模型'
+     q.value=''
      picker.hidden=false
-     if(picker.open)filter()
-     else if(expand)picker.open=true
+     filter()
     }catch(e){
-     if(live())hint.textContent=e.message+'。'+(models.length?'已保留原列表。':'')+'可重试或手填模型 ID。'
-    }finally{
-     loading=false;pull.disabled=false;pull.textContent=models.length?'刷新模型':'拉取模型'
-    }
+     if(live())hint.textContent=e.message+'。'+(picker.hidden?'':'已保留原列表。')+'可重试或手填模型 ID。'
+    }finally{pull.textContent='拉取模型'}
    }
-   picker.hidden=!models.length
-   if(models.length)pull.textContent='刷新模型'
-   let started=false
-   const start=()=>{
-    if(started||!el.open||!live())return
-    started=true
-    if(!p.model||!models.length)void load(!p.model)
-   }
-   el.ontoggle=start
-   start()
   }
   for(const p of c.profiles){
    const el=make('details'),summary=make('summary','',p.name)
@@ -2091,7 +2076,7 @@ async function sitePanel(c,admin,scopes,epoch){
 
    function render(){
     sub.replaceChildren()
-    el.ontoggle=null;lists.delete(p.id)
+    lists.delete(p.id)
     if(!p.kind)return
     const selected=savedSites.get(site.value)
     if(site.selectedIndex<0){sub.append(make('p','','站点不存在，请重新选择。'));return}
