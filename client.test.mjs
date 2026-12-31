@@ -372,3 +372,17 @@ test('independent query quotas preserve order and exclude hidden, tool and swipe
  assert.equal(await run(),'')
  assert.equal(requests.at(-2).action,'syncNative')
 })
+
+test('SillyTavern receives sampler fields in the fifth argument with explicit zero intact',async()=>{
+ const {env,c,requests}=fixture()
+ let args
+ c.ConnectionManagerRequestService={sendRequest:async(...input)=>{args=input;return {content:'test'}}}
+ const sampling={temperature:0,top_k:30,top_p:.8}
+ await env.viaST('c:A/',{profile:'p',prompt:'正文',max:8192,stream:false,id:'job',sampling})
+ assert.equal(args[0],'p')
+ assert.equal(args[2],8192)
+ assert.equal(args[3].stream,false)
+ assert.equal(args[3].includePreset,false)
+ assert.deepEqual(args[4],sampling)
+ assert.equal(requests.at(-1).action,'repair')
+})

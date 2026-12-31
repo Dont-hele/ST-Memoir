@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.8',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.9',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -71,7 +71,7 @@ async function sync(){
 async function viaST(chat,job){
  let text='',last=0
  try{
-  const response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,[{role:'user',content:job.prompt}],job.max||4096,{extractData:true,includePreset:false,stream:job.stream!==false})
+  const response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,[{role:'user',content:job.prompt}],job.max||4096,{extractData:true,includePreset:false,stream:job.stream!==false},job.sampling||{})
   if(typeof response==='function'){
    for await(const chunk of response()){
     text=chunk.text
@@ -652,6 +652,7 @@ async function show(which=view,selectedJob){
   if(epoch!==pageId)return
   if(ver!==VERSION)throw Error('版本不同，请同时更新前后端。前端 '+VERSION+' · 后端 '+ver)
   main.replaceChildren()
+  if(which==='prompts')return await promptPanel(config,epoch)
   if(which==='settings')return settings(config,admin)
   if(which==='rules')return await rulesPanel(epoch)
   if(which==='demo'){
@@ -677,13 +678,132 @@ async function show(which=view,selectedJob){
  }catch(e){if(epoch===pageId)main.replaceChildren(make('p','warn',e.message),button('重试',()=>show()))}
 }
 
+async function promptPanel(c,epoch){
+ const data=await rpc('promptPlans')
+ if(epoch!==pageId)return
+ const titles={small:'小总结',table:'增量填表',test:'连接测试'}
+ const panel=card(main,'提示词方案','每个任务独立选用方案，保存后对当前酒馆用户的所有聊天生效。')
+ const task=input(panel,'任务','small','select',Object.entries(titles))
+ const picker=input(panel,'查看方案','','select')
+ const state=make('p','mm-plan-state'),editor=make('div','mm-plan-editor')
+ const footer=make('div','rules-footer'),status=make('p','', '内置方案只读')
+ const key=()=>task.value
+ const entries=()=>[...data.builtins,...data.custom].filter(p=>p.task===key())
+ const current=()=>entries().find(p=>p.id===picker.value)
+ const dirty=()=>{status.textContent='有未保存的改动'}
+ const display=p=>(data.builtins.includes(p)?'内置 · ':'自定义 · ')+p.name
+ function create(copy){
+  const origin=current()
+  const prefix=copy?origin.name.slice(0,48)+' · 副本':titles[key()]+'方案'
+  let n=1
+  while([...data.builtins,...data.custom].some(p=>p.name===prefix+' '+n))n++
+  const p={id:'p'+Date.now().toString(36)+Math.random().toString(36).slice(2,9),task:key(),name:prefix+' '+n,text:copy?origin.text:''}
+  data.custom.push(p)
+  render(p.id);dirty()
+ }
+ panel.append(state)
+ row(panel,button('＋ 新建方案',()=>create(false)),button('复制为自定义',()=>create(true)))
+ panel.append(editor)
+ function render(id=data.active[key()]){
+  const all=entries()
+  picker.replaceChildren(...all.map(p=>new Option(display(p),p.id)))
+  picker.value=id
+  const p=current(),builtin=data.builtins.includes(p)
+  editor.replaceChildren()
+  const describe=()=>{state.textContent='当前选用 · '+all.find(x=>x.id===data.active[key()]).name}
+  describe()
+  if(!builtin){
+   const name=input(editor,'方案名称',p.name)
+   name.maxLength=60
+   name.oninput=()=>{p.name=name.value;picker.options[picker.selectedIndex].textContent=display(p);describe();dirty()}
+  }
+  const text=input(editor,builtin?'内置提示词 · 只读':'提示词正文',p.text,'area')
+  text.rows=16;text.readOnly=builtin;text.spellcheck=false
+  if(!builtin)text.oninput=()=>{p.text=text.value;dirty()}
+  const selected=data.active[key()]===id
+  const use=button(selected?'已选用':'选用此方案',()=>{data.active[key()]=id;render(id);dirty()},!selected)
+  use.disabled=selected
+  const actions=[use]
+  if(!builtin)actions.push(button('删除方案',()=>{
+   if(selected)throw Error('请先选用同一任务的其他方案')
+   if(confirm('删除「'+p.name+'」？保存全部方案后生效。')){
+    data.custom.splice(data.custom.indexOf(p),1)
+    render();dirty()
+   }
+  }))
+  row(editor,...actions)
+  if(key()!=='test'){
+   const root=key()==='small'?'Memory、Thing、Floor、Tag、Content':'Operations 与操作行'
+   editor.append(make('p','','保留 '+root+' 等输出格式。{{start}} 和 {{end}} 会替换为本批首末楼号，缺少时自动补充楼层范围。'))
+   const after=fold(editor,'调用时追加的内容','先追加「连接」中的补充提示词，再附上清洗后的素材。可在日志查看实际发送的完整提示词。')
+   after.append(make('pre','',c.extra?.[key()]||'（无补充提示词）'),make('p','',key()==='small'?'本批原文与此前最多 25 条事件摘要。':'当前表格、锁定路径、本批原文和此前最多 5 楼参考消息。'))
+  }else editor.append(make('p','','仅用于生成模型的连接测试。向量服务单独测试维度。'))
+ }
+ picker.onchange=()=>render(picker.value)
+ task.onchange=()=>render()
+ const save=button('保存全部方案',async()=>{
+  const payload=()=>({active:data.active,custom:data.custom})
+  const snapshot=fmt(payload())
+  try{
+   const saved=await rpc('savePromptPlans',{...payload(),version:data.version})
+   data.version=saved.version
+   status.textContent=snapshot===fmt(payload())?'方案已保存':'有未保存的改动'
+  }catch(e){status.textContent=e.message;throw e}
+ },true)
+ footer.append(status,save);main.append(footer)
+ render()
+}
+
+// An empty control omits the parameter. Zero is an explicit value.
+function numberFields(parent,source,defs){
+ const grid=make('div','mm-param-grid'),fields=[]
+ parent.append(grid)
+ for(const [key,label,min,max,placeholder,decimal] of defs){
+  const f=input(grid,label,source[key]??'','number')
+  f.min=min;f.step=decimal?'any':1;f.inputMode=decimal?'decimal':'numeric'
+  if(max!=null)f.max=max
+  f.placeholder=placeholder||'留空不传'
+  fields.push({f,key,label})
+ }
+ return ()=>{
+  const values={}
+  for(const {f,key,label} of fields){
+   if(!f.checkValidity())throw Error('请检查「'+label+'」的数值与范围')
+   if(f.value!=='')values[key]=Number(f.value)
+  }
+  return values
+ }
+}
+const generationFields=[
+ ['max','最大输出 Token',1,null,'默认 4096'],['temperature','温度',0,null,'',true],
+ ['topK','Top K',0],['topP','Top P',0,1,'0–1',true],
+]
+const retriesField=['retries','失败重试（0–3）',0,3,'默认 0']
+function generationSettings(parent,p){
+ const readNumbers=numberFields(parent,p,generationFields)
+ const retryBox=make('div');parent.append(retryBox)
+ const retries=numberFields(retryBox,p,[retriesField])
+ let stream=p.stream!==false
+ switchRow(parent,'流式输出',stream).onToggle=v=>{stream=v}
+ parent.append(make('p','','采样项留空时不传，填 0 会发送 0。请按模型支持情况设置，部分接口不接受 Top K。'))
+ return {update:st=>{retryBox.hidden=st},read:()=>({...readNumbers(),...(!retryBox.hidden?retries():{}),stream})}
+}
+function taskOverrides(parent,src){
+ const title=fold(parent,'单独设置生成参数','留空沿用连接参数。重试仅用于直连接口。')
+ const read=numberFields(title,src,[...generationFields,retriesField].map(d=>{const a=[...d];a[4]='跟随连接';return a}))
+ const stream=input(title,'流式输出',src.stream==null?'':String(src.stream),'select',[['','跟随连接'],['true','开启'],['false','关闭']])
+ const model=input(title,'覆盖模型 ID 或酒馆连接 ID',src.model||'')
+ model.placeholder='跟随连接'
+ return ()=>({...read(),...(stream.value?{stream:stream.value==='true'}:{}),...(model.value.trim()?{model:model.value.trim()}:{})})
+}
+
 function settings(c,admin){
  const profiles=ctx().extensionSettings?.connectionManager?.profiles||[]
  const form=card(main,'连接中心','密钥保存在酒馆用户目录。外部接口接收相应的正文或向量化文本。请使用可信接口。'+(admin?'':' 非管理员限用酒馆连接。'))
  const list=make('div'),refs=[]
  form.append(list)
  const bindings=card(main,'任务绑定','在概览的「周期与顺延」中设置时间。填表另读此前 5 楼作参考。')
- const selects={},extra={}
+ const selects={},extra={},overrides={}
  function choices(){
   for(const [key,el] of Object.entries(selects)){
    const old=el.dataset.ready?el.value:c.assign[key]||''
@@ -707,21 +827,31 @@ function settings(c,admin){
   const url=input(remote,'API 根地址（含版本路径）',p.url)
   const key=input(remote,p.hasKey?'密钥 · 留空保留，输入 - 清除':'密钥',null,'password')
   const model=input(remote,'模型 ID',p.kind==='st'?'':p.model)
-  const options=input(item,'参数 · JSON',fmt(Object.fromEntries(Object.entries({stream:true,max:4096,timeout:180,retries:0,...p}).filter(([k])=>['stream','max','temperature','timeout','retries','dimensions','batch','queryPrefix','docPrefix'].includes(k)))),'area')
+  const gen=make('div'),vec=make('div')
+  item.append(gen,vec)
+  const generation=generationSettings(gen,p)
+  const readVector=numberFields(vec,p,[['dimensions','向量维度',1,null,'模型默认'],['batch','每批切片（1–32）',1,32,'默认 8']])
+  const queryPrefix=input(vec,'查询前缀',p.queryPrefix),docPrefix=input(vec,'文档前缀',p.docPrefix)
   const ref={id:p.id||('c'+Date.now()+Math.floor(Math.random()*1000)),name,kind,read:()=>{
-   const opt=parseJSON(options.value)
+   const opt=kind.value==='embed'?{...readVector(),queryPrefix:queryPrefix.value||(p.queryPrefix==null?undefined:''),docPrefix:docPrefix.value||(p.docPrefix==null?undefined:'')}:generation.read()
    return {...opt,name:name.value,id:ref.id,kind:kind.value,url:kind.value==='st'?'':url.value.trim(),key:key.value,model:kind.value==='st'?st.value:model.value.trim()}
   }}
   refs.push(ref)
   function update(){
    local.hidden=kind.value!=='st';remote.hidden=!local.hidden
+   gen.hidden=kind.value==='embed';vec.hidden=!gen.hidden;generation.update(!local.hidden)
    url.placeholder=({openai:'https://api.openai.com/v1',gemini:'https://generativelanguage.googleapis.com/v1beta',anthropic:'https://api.anthropic.com/v1',embed:'https://api.openai.com/v1'})[kind.value]||''
    choices()
   }
   kind.onchange=update;name.onchange=choices;update()
   row(item,button('测试已保存连接',async()=>{
    if(kind.value==='st'){
-    const data=await ctx().ConnectionManagerRequestService.sendRequest(st.value,[{role:'user',content:'Reply OK only'}],128,{stream:false,extractData:true,includePreset:false})
+    const saved=c.profiles.find(x=>x.id===ref.id)
+    if(saved?.kind!=='st')throw Error('请先保存连接')
+    const plans=await rpc('promptPlans')
+    const content=[...plans.builtins,...plans.custom].find(x=>x.task==='test'&&x.id===plans.active.test).text
+    const params=Object.fromEntries(Object.entries({temperature:saved.temperature,top_k:saved.topK,top_p:saved.topP}).filter(([,v])=>Number.isFinite(v)))
+    const data=await ctx().ConnectionManagerRequestService.sendRequest(saved.model,[{role:'user',content}],128,{stream:false,extractData:true,includePreset:false},params)
     if(!data?.content)throw Error('未收到正文')
     item.append(make('p','',data.content.slice(0,200)))
    }else item.append(make('p','',(await rpc('test',{profile:ref.id})).text))
@@ -733,7 +863,8 @@ function settings(c,admin){
  for(const [k,n] of Object.entries(names)){
   selects[k]=input(bindings,n,c.assign[k],'select')
   if(k!=='embedding'){
-   const group=fold(bindings,n+' · 补充提示词')
+   const group=fold(bindings,n+' · 参数与补充提示词','主提示词可在「提示词」页查看或新建方案。')
+   overrides[k]=taskOverrides(group,c.overrides?.[k]||{})
    extra[k]=input(group,'补充提示词',c.extra?.[k])
   }
  }
@@ -741,13 +872,12 @@ function settings(c,admin){
  const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
- const overrides=input(more,'任务覆盖 · table / small',fmt(c.overrides||{}),'area')
- const options=input(more,'评分参数 · budget 为总字符上限，0 不限',fmt({min:42,detail:46,sim:.35,limit:25,budget:0,graph:true,prf:true,weights:defaults,...c.options}),'area')
+ const options=input(more,'评分参数 · 最多 25 个事件',fmt({min:42,detail:46,sim:.35,limit:25,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
-  const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:parseJSON(overrides.value),options:parseJSON(options.value)}
+  const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:{...c.overrides},options:parseJSON(options.value)}
   for(const k in selects){
    cfg.assign[k]=selects[k].value
-   if(extra[k])cfg.extra[k]=extra[k].value
+   if(extra[k]){cfg.extra[k]=extra[k].value;cfg.overrides[k]=overrides[k]()}
   }
   if(cfg.profiles.some(p=>!p.model||p.kind!=='st'&&!p.url))throw Error('请填写连接地址和模型')
   await rpc('save',{config:cfg});wakeAuto();globalThis.toastr?.success('配置已保存','拾忆');await show()
@@ -917,6 +1047,7 @@ async function record(chat,c,epoch){
  if(epoch!==pageId)return
  if(!original){card(main,'还没有真实召回','开启召回并在预设里加入宏后，正常生成一轮即可查看。');return}
  const box=card(main,'重新试算','使用同一查询与本地向量，不发 API 请求。仅保留上次真实结果。')
+ if(original.opts)delete original.opts.budget
  const opt=input(box,'评分配置',fmt({min:42,detail:46,limit:25,weights:defaults,...original.opts}),'area')
  const output=make('div');main.append(output)
  function paint(r,trial){
@@ -961,7 +1092,7 @@ async function logs(chat,epoch,selectedJob){
   if(labels.has(id))labels.get(id).textContent=jobTitle(j)+' · '+status(j)
   if(j.status==='review')reviewRedo(details,chat,j)
   const detail=card(details,jobTitle(j),j.error||status(j))
-  detail.append(make('pre','',fmt({model:j.model,firstMs:j.first,totalMs:j.ms,usage:j.usage,preview:j.preview})))
+  detail.append(make('pre','',fmt({方案:j.planName,model:j.model,firstMs:j.first,totalMs:j.ms,usage:j.usage,preview:j.preview})))
   if(j.outputRules?.length)detail.append(make('p','','模型返回规则在收齐后执行。流式预览为原始内容，手动修复直接解析，不重复处理。'))
   if(j.originalOutput!=null){
    const raw=make('details');raw.append(make('summary','','清洗前的模型返回'),make('pre','',j.originalOutput));detail.append(raw)
@@ -991,7 +1122,7 @@ function install(){
  close.setAttribute('aria-label','关闭')
  close.append(icon('close'))
  head.append(brand,demo,close)
- for(const [id,name] of Object.entries({overview:'概览',library:'记忆库',record:'上次召回',logs:'日志',rules:'正则',settings:'连接'})){
+ for(const [id,name] of Object.entries({overview:'概览',library:'记忆库',record:'上次召回',logs:'日志',rules:'正则',prompts:'提示词',settings:'连接'})){
   const b=button(name,()=>show(id));b.dataset.key=id;tabs.append(b)
  }
  win.id='st-memoir-panel'
