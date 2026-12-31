@@ -25,7 +25,7 @@ function fixture(){
   eventTypes:{CHAT_CHANGED:'switch',GENERATION_ENDED:'end',MESSAGE_SENT:'sent',MESSAGE_RECEIVED:'received'},getRequestHeaders:()=>({})
  }
  const env={
-  Option:class{constructor(text,value){this.text=text;this.value=value}},
+  structuredClone,Option:class{constructor(text,value){this.text=text;this.value=value}},
   document:{createElement:()=>new Element(),body,querySelector:s=>{
    if(s==='#extensionsMenu')return host
    if(s==='#st-memoir-wand')return host.children[0]
@@ -127,7 +127,7 @@ test('wand opens modal; sample rules sort by phase, persist under card and close
  await find(dialog,'＋ 排除状态栏示例').onclick()
  await find(dialog,'＋ 保留正文示例').onclick()
  await find(dialog,'试跑草稿').onclick()
- await find(dialog,'保存全部规则').onclick()
+ await find(dialog,'保存清洗规则').onclick()
  const save=requests.at(-1)
  assert.equal(save.action,'saveRules')
  assert.equal(save.scope,'c:test/')
@@ -400,14 +400,14 @@ test('native hide keeps N covered floors, respects manual hiding, restores only 
  c.chat[4].extra={type:'comment'}
  c.saveChat=async()=>{}
  await env.reconcileHide(chat)
- assert.deepEqual([...env.ownedFloors()],[0,1,2,5,9,10,11,12,13,14,15])
+ assert.deepEqual([...env.ownedFloors()],[0,1,2,4,5,9,10,11,12,13,14,15])
  c.chatMetadata.memoirKeep=0
  await env.reconcileHide(chat)
  assert.equal(env.ownedFloors().at(-1),20)
  assert.ok(!c.chat[21].is_system)
  c.saveChat=async()=>{throw Error('disk full')}
  await assert.rejects(env.reconcileHide(chat,'restore'),/disk full/)
- assert.equal(env.ownedFloors().length,16)
+ assert.equal(env.ownedFloors().length,17)
  c.saveChat=async()=>{}
  await env.reconcileHide(chat,'restore')
  assert.equal(env.ownedFloors().length,0)
@@ -509,7 +509,7 @@ test('a new preset waits for a click and reveals models without a second disclos
  const cfg={sites:[{id:'s',name:'Test',url:'https://example.test/v1',kind:'openai',models:['cached']}],profiles:[]}
  await env.sitePanel(cfg,true,[],0)
  await find('模型预设').onclick()
- await find('＋ 新建预设').onclick()
+ await find('＋ 新建LLM预设').onclick()
  const pulls=()=>requests.filter(x=>x.action==='models').length
  const panel=all(main).find(el=>el.className==='mm-model-panel')
  assert.equal(pulls(),0)
@@ -525,4 +525,22 @@ test('a new preset waits for a click and reveals models without a second disclos
  await find('拉取模型').onclick()
  assert.equal(panel.hidden,false)
  assert.equal(pulls(),2)
+})
+
+test('hidden users stay out of both task requests and recall, preserving physical positions',async()=>{
+ const {env,c,requests,intercept}=fixture()
+ c.chat[1].is_user=true;c.chat[1].is_system=true
+ c.chat[2].is_system=true
+ c.chat[3].is_user=true
+ const s=await env.sync()
+ for(const kind of ['small','table']){
+  await env.start(s,kind,4,false,null,{from:0,preview:true})
+  const b=requests.at(-1)
+  assert.deepEqual(b.hiddenUsers,[1])
+  assert.deepEqual(b.messages.map(x=>x.floor),[0,2,3,4])
+ }
+ c.chat.length=3
+ await intercept(c.chat,0,null,'normal')
+ assert.deepEqual(requests.findLast(b=>b.action==='cleanQuery').messages.map(m=>m.floor),[0])
+ assert.deepEqual([...env.vectorDocuments({tags:[['人物','甲','主要'],['事件','渡江']],content:'渡江。'},'文档 ')],['文档 人物 甲 主要\n事件 渡江','文档 渡江。'])
 })

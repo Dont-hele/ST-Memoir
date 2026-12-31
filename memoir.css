@@ -125,7 +125,7 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-panel .mm-cycle{display:grid;grid-template-columns:auto 1fr 1fr;gap:10px;align-items:center;margin:14px 0 18px}
 #st-memoir-panel .mm-cycle b{font-weight:500;font-size:.92em;padding-top:20px}
 #st-memoir-panel .mm-cycle label{margin:0;font-size:13px}
-#st-memoir-panel .mm-cycle small{grid-column:1/-1}
+#st-memoir-panel .mm-cycle :is(small,button){grid-column:1/-1}
 #st-memoir-panel .mm-description small{white-space:pre-line}
 #st-memoir-panel .mm-job:first-of-type{border-top:1px solid var(--hair)}
 #st-memoir-panel .mm-keep{padding:0 0 11px;border-bottom:1px solid var(--hair)}

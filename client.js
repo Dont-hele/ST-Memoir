@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.11.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.12',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -19,7 +19,7 @@ const sourceCode={user:'u',ai:'a',system:'s',comment:'c',skip:'x'}
 const defaultPolicy={user:true,ai:true}
 function selected(m,policy=defaultPolicy,query=false){
  const source=sourceOf(m)
- if(query&&m.is_system&&['ai','user'].includes(source))return false
+ if(m.is_system&&(source==='user'||query))return false
  return !!policy[source]
 }
 function asInput(m,floor){
@@ -91,13 +91,14 @@ async function start(state,kind,end,scheduled=false,redoStart=null,options={}){
  if(!same(chat))throw Error('聊天已切换')
  const first=options.from??redoStart??state.until[kind]+1
  const lo=Math.max(0,first-(kind==='table'?5:0)),slice=[]
- const ms=messages()
+ const ms=messages(),hiddenUsers=[]
  for(let floor=lo;floor<=end;floor++){
   const m=ms[floor]
   if(!m||state.hashes[floor]!==fingerprint(m)||sourceCode[sourceOf(m)]!==state.sources[floor])throw Error('消息已变化，请刷新')
+  if(m.is_system&&sourceOf(m)==='user')hiddenUsers.push(floor)
   if(selected(m,state.policies?.[kind]))slice.push(asInput(m,floor))
  }
- const r=await rpc(options.preview?'preview':'start',{...options,chat,scope,kind,revision,rulesVersion:state.rulesVersion,start:first,end,scheduled,...(redoStart==null?{}:{redo:true}),messages:slice})
+ const r=await rpc(options.preview?'preview':'start',{...options,chat,scope,kind,revision,rulesVersion:state.rulesVersion,start:first,end,scheduled,...(redoStart==null?{}:{redo:true}),messages:slice,hiddenUsers})
  if(options.preview)return r
  if(r.prompt)void viaST(chat,r)
  return r.id
@@ -132,7 +133,7 @@ function reconcileHide(chat,mode='sync'){
   const changes=[]
   for(const [i,msg] of ms.entries()){
    const owned=msg.extra?.stMemoirHidden===true
-   const eligible=want.has(i)&&['user','ai'].includes(sourceOf(msg))
+   const eligible=want.has(i)
    const hidden=!!msg.is_system
    const remove=owned&&(!eligible||mode==='restore'||!hidden)
    const add=eligible&&!hidden&&(enabled||mode==='apply')&&mode!=='restore'
@@ -170,7 +171,7 @@ function hideControls(parent,s,m){
   const valid=new Set()
   for(const [a,b] of hide)for(let i=a;i<=b;i++)valid.add(i)
   const ranges=v=>v.map(([a,b])=>'#'+a+(b===a?'':'–'+b)).slice(0,8).join('、')||'无'
-  report.textContent='拾忆已隐藏 '+owned.length+' 楼 · 其他来源 '+Math.max(0,messages().filter(x=>x.is_system&&['ai','user'].includes(sourceOf(x))).length-owned.length)+' 楼。应隐藏 '+ranges(hide)+'，衔接 '+ranges(bridge)+'。待恢复 '+owned.filter(i=>!valid.has(i)).length+' 楼。'
+  report.textContent='拾忆已隐藏 '+owned.length+' 楼 · 其他来源 '+Math.max(0,messages().filter(x=>x.is_system).length-owned.length)+' 楼。应隐藏 '+ranges(hide)+'，衔接 '+ranges(bridge)+'。待恢复 '+owned.filter(i=>!valid.has(i)).length+' 楼。'
  }
  inspect();panel.append(report)
  row(panel,button('检查隐藏状态',inspect),button('立即应用隐藏',async()=>{
@@ -251,7 +252,7 @@ function askRun(s,config,onEntry=false){
  dialog.oncancel=e=>{e.preventDefault();later()}
  dialog.onclose=()=>{if(question===dialog)question=null;dialog.remove()}
  if(total){
-  dialog.append(make('small','','只处理到期范围，含酒馆已隐藏的剧情。按正则页的来源设置发送给绑定模型，可能产生费用。'))
+  dialog.append(make('small','','只处理到期范围，含已隐藏的 AI 正文，跳过已隐藏的用户输入。按正则页的来源设置发送给绑定模型，可能产生费用。'))
   controls.append(button('稍后',later),button('立即总结',()=>{
    if(!same(s.chat)){close();return}
    if(ctx().isGenerating?.()){dialog.querySelector('h3').textContent='请等待本轮生成结束';return}
@@ -589,7 +590,11 @@ function scheduleEditor(task,config,s,titles){
   period.oninput=delay.oninput=preview
   preview()
   fields[k]={period,delay,preview}
-  box.append(sample);editor.append(box)
+  box.append(sample,button('保存'+titles[k]+'周期',async()=>{
+   if(!preview())throw Error('请检查周期和顺延')
+   await rpc('saveSchedule',{kind:k,period:{[k]:+period.value},delay:{[k]:+delay.value}})
+   globalThis.toastr?.success(titles[k]+'周期已保存','拾忆')
+  }));editor.append(box)
  }
  const status=make('p')
  editor.append(status,button('保存周期与顺延',async()=>{
@@ -608,7 +613,7 @@ function overview(s,m,config,ver){
  const {chat}=s
  const cover=card(main,'酒馆末楼 #'+s.len+'　·　共 '+(s.len+1)+' 条')
  const count=k=>messages().filter(m=>selected(m,s.policies?.[k])).length
- cover.append(make('p','','小总结可用 '+count('small')+' 条 · 填表可用 '+count('table')+' 条'+(s.hidden?'\n酒馆已隐藏的剧情共 '+s.hidden+' 条，按来源设置处理。':'')))
+ cover.append(make('p','','小总结可用 '+count('small')+' 条 · 填表可用 '+count('table')+' 条'+(s.hidden?'\n酒馆已隐藏的剧情共 '+s.hidden+' 条，已隐藏的用户输入不参与处理。':'')))
  cover.className='mm-cover'
  const counts=make('div','counts')
  s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','追踪中'][i]);b.prepend(make('b','',v));counts.append(b)})
@@ -691,7 +696,7 @@ function overview(s,m,config,ver){
     if(v){deferred=null;wakeAuto()}
    }
   }
- }else toggle('memoirAuto','自动维护','自动填表、总结并补齐到期批次，可能产生费用','将从已保存的进度开始补齐历史，按来源设置发送聊天素材（含酒馆已隐藏的剧情），可能产生费用。继续？')
+ }else toggle('memoirAuto','自动维护','自动填表、总结并补齐到期批次，可能产生费用','将从已保存的进度开始补齐历史，按来源设置发送聊天素材（跳过已隐藏的用户输入），可能产生费用。继续？')
  const opts=fold(f,'注入宏与召回关键词','将以下两个宏各放进世界书或预设一次。')
  opts.append(make('pre','','{{memory_table}}\n{{memory_recall}}'))
  const re=input(opts,'补充关键词正则 · 读取捕获组，留空关闭',m.memoirPattern)
@@ -769,6 +774,10 @@ async function show(which=view,selectedJob){
   if(!compatibleServer(ver)&&!capabilities.includes('sites'))throw Error('此版前端需要 Alpha 9 兼容后端。前端 '+VERSION+' · 后端 '+ver)
   main.replaceChildren()
   const modern=capabilities.includes('sites')
+  if(which==='settings'&&modern&&['0.1.0-alpha.9','0.1.0-alpha.10','0.1.0-alpha.11'].includes(ver)){
+   card(main,'请先更新后端','分开的站点和预设需要 Alpha 12 后端，更新后重启酒馆并刷新页面。')
+   return
+  }
   if(which==='settings')return modern?await sitePanel(config,admin,scopes,epoch):settings(config,admin)
   if(['prompts','rules'].includes(which))secondary(main,[['prompts','提示词'],['rules','正则']],which)
   if(!modern&&['jobs','health'].includes(which)){card(main,'需要 Alpha 10 后端','其他页面仍可使用。');return}
@@ -896,7 +905,7 @@ function sequenceEditor(panel,p,readonly,dirty){
    up.disabled=i===0;down.disabled=i===items.length-1
    const actions=make('div','mm-msg-tools')
    actions.append(up,down,button('复制',()=>insertAt(i+1,{...m,title:((m.title||'消息').slice(0,95)+' 副本')})),button('删除',()=>{
-    if(m.content.trim()&&!confirm('删除第 '+(i+1)+' 条消息？保存全部方案后生效。'))return
+    if(m.content.trim()&&!confirm('删除第 '+(i+1)+' 条消息？保存方案后生效。'))return
     items.splice(i,1);open.delete(m);dirty();draw()
    }))
    d.append(actions)
@@ -921,6 +930,7 @@ const ruleDrafts=new Map()
 async function promptPanel(c,epoch){
  const data=pendingPlan?.data||await rpc('promptPlans')
  if(epoch!==pageId)return
+ const original=pendingPlan?.original||structuredClone({custom:data.custom,active:data.active})
  const titles={small:'小总结',table:'增量填表',test:'连接测试'}
  const panel=card(main,'提示词方案','每个任务独立选用方案，保存后对当前酒馆用户的所有聊天生效。')
  if(!data.multiMessage)panel.append(make('p','warn','更新拾忆后端到 Alpha 11 并重启酒馆后可使用多消息编辑器。'))
@@ -931,7 +941,7 @@ async function promptPanel(c,epoch){
  const key=()=>task.value
  const entries=()=>[...data.builtins,...data.custom].filter(p=>p.task===key())
  const current=()=>entries().find(p=>p.id===picker.value)
- const dirty=()=>{pendingPlan={data,task:task.value,id:picker.value};status.textContent='有未保存的改动'}
+ const dirty=()=>{pendingPlan={data,original,task:task.value,id:picker.value};status.textContent='有未保存的改动'}
  const display=p=>(data.builtins.includes(p)?'内置 · ':'自定义 · ')+p.name
  function create(copy){
   const origin=current()
@@ -981,7 +991,7 @@ async function promptPanel(c,epoch){
   const actions=[use]
   if(!builtin)actions.push(button('删除方案',()=>{
    if(selected)throw Error('请先选用同一任务的其他方案')
-   if(confirm('删除「'+p.name+'」？保存全部方案后生效。')){
+   if(confirm('删除「'+p.name+'」？保存方案后生效。')){
     data.custom.splice(data.custom.indexOf(p),1)
     render();dirty()
    }
@@ -998,16 +1008,27 @@ async function promptPanel(c,epoch){
  }
  picker.onchange=()=>render(picker.value)
  task.onchange=()=>render()
- const save=button('保存全部方案',async()=>{
-  const payload=()=>({active:data.active,custom:data.custom})
-  const snapshot=fmt(payload())
+ let saving=false
+ async function savePlans(task){
+  if(saving)throw Error('正在保存，请稍候')
+  saving=true
+  const payload=structuredClone({active:data.active,custom:data.custom})
+  if(task){
+   payload.active={...original.active,[task]:data.active[task]}
+   payload.custom=[...original.custom.filter(p=>p.task!==task),...payload.custom.filter(p=>p.task===task)]
+  }
   try{
-   const saved=await rpc('savePromptPlans',{...payload(),version:data.version})
+   const saved=await rpc('savePromptPlans',{...payload,version:data.version})
    data.version=saved.version
-   if(snapshot===fmt(payload()))pendingPlan=null
-   status.textContent=snapshot===fmt(payload())?'方案已保存':'有未保存的改动'
+   Object.assign(original,payload)
+   const clean=Object.keys(titles).every(k=>data.active[k]===original.active[k]&&fmt(data.custom.filter(p=>p.task===k))===fmt(original.custom.filter(p=>p.task===k)))
+   if(clean)pendingPlan=null
+   status.textContent=clean?'方案已保存':'已保存 · 其他改动尚未保存'
   }catch(e){status.textContent=e.message;throw e}
- },true)
+  finally{saving=false}
+ }
+ panel.append(button('保存当前任务方案',()=>savePlans(key()),true))
+ const save=button('保存全部方案',()=>savePlans(),true)
  footer.append(status,button('放弃修改',()=>{if(!pendingPlan||confirm('放弃未保存的提示词？')){pendingPlan=null;return show('prompts')}}),save);main.append(footer)
  if(pendingPlan)status.textContent='有未保存的改动'
  render(pendingPlan?.id)
@@ -1297,6 +1318,9 @@ async function finishLibrary(chat){
  generation++;cache={}
  await show('library')
 }
+function vectorDocuments(r,prefix=''){
+ return [prefix+r.tags.map(t=>t.join(' ')).join('\n'),prefix+r.content]
+}
 function sliceLibrary(data,chat){
  const box=card(main,'记忆切片','标有「批次」的楼层由程序统一绑定。展开事件可编辑正文、细节或重做本批。')
  const rows=new Map(data.rows.map(r=>[r.id,r]))
@@ -1316,8 +1340,71 @@ function sliceLibrary(data,chat){
  }))
  if(!events.length){box.append(make('p','','完成小总结后，事件会按来源楼层显示在这里。'));return}
  const q=input(box,'查找正文、标签或楼层')
- const list=make('div');box.append(list)
+ const list=make('div'),bottom=make('div')
+ let vectors=data.vectors,timer,onlyFailed=false,refreshId=0
+ const labels={ready:'已向量化',pending:'等待向量化',running:'向量化中',failed:'向量化失败'}
+ const isFailed=r=>vectors?.status?.[r.id]?.state==='failed'
+ const watches=new Set()
+ const summary=make('p')
+ const filter=button('只看失败',()=>{
+  onlyFailed=!onlyFailed;filter.textContent=onlyFailed?'查看全部':'只看失败';render()
+ })
+ const retryAll=button('一键重试失败',async()=>{try{await retry()}finally{setTimeout(update,0)}})
+ const refreshButton=button('刷新向量状态',refresh)
+ box.append(summary,list,bottom)
+ if(vectors?.bound)row(bottom,filter,refreshButton,retryAll)
+ function update(){
+  clearTimeout(timer)
+  if(!vectors?.bound){summary.textContent='未绑定可用向量模型';return}
+  const counts={ready:0,pending:0,running:0,failed:0}
+  for(const v of Object.values(vectors.status))counts[v.state]++
+  summary.textContent=vectors.model+' · 已完成 '+counts.ready+' / '+data.rows.length+' · 失败 '+counts.failed+(vectors.busy?' · 向量化中':'')
+  retryAll.disabled=!!vectors.busy||!counts.failed
+  filter.disabled=!onlyFailed&&!counts.failed
+  for(const paint of watches)paint()
+  if(vectors.busy||vectors.scheduled)timer=setTimeout(()=>void refresh().catch(notify),vectors.busy?1500:3500)
+ }
+ async function refresh(){
+  if(!box.isConnected||!same(chat))return
+  clearTimeout(timer)
+  const id=++refreshId
+  const next=await rpc('vectorStatus',{chat,revision:data.revision})
+  if(id!==refreshId||!box.isConnected)return
+  vectors=next
+  update()
+ }
+ async function retry(r){
+  if(!same(chat))throw Error('聊天已切换')
+  await rpc('build',{chat,revision:data.revision,...(r?{retryId:r.id}:{failedOnly:true})})
+  await refresh()
+ }
+ function vectorPanel(parent,r){
+  if(!vectors?.bound)return
+  const line=make('div','row'),label=make('p')
+  line.append(label);parent.append(line)
+  const paint=()=>{
+   const v=vectors.status[r.id]
+   label.textContent=(r.parent?'细节':'事件')+' · '+(labels[v?.state]||'待更新')+(v?.error?' · '+v.error:'')
+   line.replaceChildren(label)
+   if(isFailed(r)){
+    const btn=button('重试',()=>retry(r))
+    btn.disabled=!!vectors.busy
+    line.append(btn)
+   }
+  }
+  watches.add(paint);paint()
+  const preview=fold(parent,'向量化内容','标签和正文分别发送，已包含文档前缀。编辑下方记忆并保存后自动更新向量。')
+  preview.ontoggle=()=>{
+   if(!preview.open)return
+   const [tags,body]=vectorDocuments(r,vectors.prefix)
+   if(!preview.dataset.ready){
+    preview.dataset.ready='1'
+    preview.append(make('b','','标签'),make('pre','',tags),make('b','','正文'),make('pre','',body))
+   }
+  }
+ }
  function edit(d,r){
+  vectorPanel(d,r)
   const panel=fold(d,r.parent?'编辑细节':'编辑事件')
   panel.ontoggle=()=>{
    if(!panel.open||panel.dataset.ready)return
@@ -1330,15 +1417,23 @@ function sliceLibrary(data,chat){
   }
  }
  function render(limit=40){
-  list.replaceChildren()
+  watches.clear();list.replaceChildren()
   const query=q.value.trim()
-  const match=events.filter(r=>!query||r.floors.includes(Number(query))||[r,...parts.get(r.id)||[]].some(v=>v.content.includes(query)||v.tags.flat().join(' ').includes(query)))
+  const match=events.filter(r=>!onlyFailed||isFailed(r)||parts.get(r.id)?.some(isFailed)).filter(r=>!query||r.floors.includes(Number(query))||[r,...parts.get(r.id)||[]].some(v=>v.content.includes(query)||v.tags.flat().join(' ').includes(query)))
   list.append(make('p','',match.length+' 个事件'))
   for(const r of match.slice(0,limit)){
    const d=make('details','mm-slice')
    const title=make('summary'),lead=make('span')
    const details=parts.get(r.id)||[]
    lead.append(make('small','',sourceLabel(r)+'　·　'+details.length+' 条细节'),make('span','',r.content.slice(0,80)+(r.content.length>80?'…':'')))
+   if(vectors?.bound){
+    const badge=make('small');lead.append(badge)
+    const paint=()=>{
+     const failed=[r,...details].filter(isFailed).length
+     badge.textContent=failed?'向量化失败 · '+failed+' 条':labels[vectors.status[r.id]?.state]||''
+    }
+    watches.add(paint);paint()
+   }
    title.append(lead);d.append(title)
    d.ontoggle=()=>{
     if(!d.open||d.dataset.ready)return
@@ -1364,7 +1459,7 @@ function sliceLibrary(data,chat){
   }
   if(match.length>limit)list.append(button('继续显示',()=>render(limit+40)))
  }
- render();q.oninput=()=>render()
+ render();update();q.oninput=()=>render()
 }
 async function library(chat,s,epoch){
  const data=await rpc('data',{chat})
@@ -1567,6 +1662,8 @@ async function rulesPanel(epoch){
  draft.presets??=[]
  draft.bindings??={}
  draft.localBindings??={}
+ const saved=ruleDrafts.get(scope)?.saved||structuredClone(draft)
+ let saving=false
  const assignment=card(main,'任务分配')
  const scopeTitle=scope?(scope.startsWith('g:')?'本群聊':'本角色卡'):''
  const target=input(assignment,'应用范围',scope?'local':'global','select',[['global','全局默认'],...(scope?[['local',scopeTitle]]:[])])
@@ -1594,11 +1691,13 @@ async function rulesPanel(epoch){
     }
     changed()
    }
-   nameArea.append(button('删除预设',()=>{
+   nameArea.append(button('删除预设',async()=>{
     if([draft.bindings,draft.localBindings].some(x=>Object.values(x).includes(p.id)))throw Error('请先在任务分配中解除该预设')
-    if(!confirm('删除预设「'+p.name+'」？保存后生效。'))return
-    draft.presets.splice(draft.presets.indexOf(p),1)
-    refresh(scope?'local':'global');changed()
+    if(!confirm('确定删除预设「'+p.name+'」？'))return
+    await persist(next=>{next.presets=next.presets.filter(x=>x.id!==p.id)},'预设已删除',()=>{
+     draft.presets.splice(draft.presets.indexOf(p),1)
+     refresh(scope?'local':'global')
+    })
    }))
   }
   bindings()
@@ -1624,11 +1723,12 @@ async function rulesPanel(epoch){
    return select
   }
   function flag(parent,key,label,update){
-   const value=selected[key]??draft.bindings[key]??false
+   const value=selected[key]??draft.bindings[key]??(key==='rawOpening')
    const sw=switchRow(parent,label,value)
    sw.onToggle=next=>{
     selected[key]=next
-    stage.value=key.split(':').at(-1);preview.value='actual'
+    if(key!=='rawOpening')stage.value=key.split(':').at(-1)
+    preview.value='actual'
     if(key.startsWith('omit:'))speaker.value='user'
     update?.(next);changed()
     if(local&&reset)reset.hidden=false
@@ -1677,8 +1777,23 @@ async function rulesPanel(epoch){
    if(reset){reset.hidden=!keys.some(k=>selected[k]!=null);box.append(reset)}
    return userCount
   }
+  function saveGroup(parent,title,keys){
+   parent.append(button('保存'+title,()=>persist(next=>{
+    const dest=local?next.localBindings:next.bindings
+    for(const key of keys){
+     if(Object.hasOwn(selected,key))dest[key]=selected[key]
+     else delete dest[key]
+     if((key.startsWith('user:')||stages.some(([k])=>k===key))&&draft.presets.some(p=>p.id===dest[key])&&!saved.presets.some(p=>p.id===dest[key]))throw Error('请先保存新建的正则预设')
+    }
+   },title+'已保存')))
+  }
+  if(draft.supportsOpening){
+   flag(bindList,'rawOpening','第 0 楼跳过正则清洗')
+   bindList.append(make('p','','填表和小总结保留开场白原文。消息来源设置仍然生效。'))
+   saveGroup(bindList,'开场白设置',['rawOpening'])
+  }
   for(const [key,title] of stages){
-   if(key==='output'){choose(bindList,key,title,options,'legacy');continue}
+   if(key==='output'){choose(bindList,key,title,options,'legacy');saveGroup(bindList,title+'分配',[key]);continue}
    const box=make('div','mm-sources')
    const lead=make('b','',title)
    box.append(lead);bindList.append(box)
@@ -1690,6 +1805,7 @@ async function rulesPanel(epoch){
    const extra=fold(box,'系统通知与注释','默认跳过。放行后，这些消息可能发送到配置的模型。')
    flag(extra,'system:'+key,'纳入系统通知')
    flag(extra,'comment:'+key,'纳入独立注释')
+   saveGroup(box,title+'分配',[key,'user:'+key,'omit:'+key,'system:'+key,'comment:'+key,...(key==='query'?['userCount','aiCount','summaryRegex','bodyFallback']:[])])
   }
 
  }
@@ -1748,7 +1864,7 @@ async function rulesPanel(epoch){
   }catch(e){if(id===seq){result.textContent='';trace.textContent='';report.textContent=e.message}}
  }
  function schedule(){seq++;clearTimeout(delay);delay=setTimeout(()=>{if(epoch===pageId)void test()},350)}
- function changed(){ruleDrafts.set(scope,{draft,id:group.value});status.textContent='有未保存的改动';schedule()}
+ function changed(){ruleDrafts.set(scope,{draft,saved,id:group.value});status.textContent='有未保存的改动';schedule()}
  const current=()=>activePreset()?.rules||draft[group.value]
  const modes=[['extract','① 提取保留'],['remove','② 排除'],['replace','③ 替换']]
  const stageName=k=>modes.find(x=>x[0]===k)[1]
@@ -1848,20 +1964,38 @@ async function rulesPanel(epoch){
    if(f.size>2000000)throw Error('规则文件太大')
    const imported=parseJSON(await f.text())
    if(imported.format!=='memoir-rules-1'||!Array.isArray(imported.rules))throw Error('请选择拾忆正则组 JSON')
-   const key=group.value,merged=[...current(),...imported.rules]
-   await rpc('testRules',{global:merged,local:[],stage:'small',speaker:'ai',text:''})
-   if(epoch!==pageId||key!==group.value)return
-   if(activePreset())activePreset().rules=merged;else draft[key]=merged
-   render();changed()
-   status.textContent='已追加 '+imported.rules.length+' 条到草稿，检查后请保存'
+   const root=String(imported.name||f.name.replace(/\.json$/i,'')).trim().slice(0,50)||'导入预设'
+   let name=root
+   for(let i=2;draft.presets.some(p=>p.name.trim()===name);i++)name=root.slice(0,44)+' ('+i+')'
+   const preset={id:newKey(),name,userOnly:!!imported.userOnly,rules:imported.rules.map(r=>({...r,stages:stages.map(x=>x[0])}))}
+   await rpc('testRules',{global:[],local:[],presets:[preset],stage:'small',speaker:'ai',text:''})
+   if(epoch!==pageId)return
+   if(draft.presets.length>=50)throw Error('最多保存 50 套预设')
+   draft.presets.push(preset)
+   preview.value='edited';refresh(preset.id);changed()
+   status.textContent='已导入「'+name+'」，请检查并保存预设'
   }catch(e){status.textContent=e.message}
   finally{picker.value=''}
  }
  editor.append(button('＋ 添加规则',()=>add(),true))
  const examples=fold(editor,'使用示例规则')
  row(examples,button('＋ 排除状态栏示例',()=>add({name:'排除状态栏',mode:'remove',pattern:'<status>[\\s\\S]*?</status>'})),button('＋ 保留正文示例',()=>add({name:'保留正文',mode:'extract',pattern:'<正文>([\\s\\S]*?)</正文>'})))
- editor.append(list,picker)
- row(editor,button('导入到本组',()=>picker.click()),button('导出本组',()=>download({format:'memoir-rules-1',rules:current()},'Memoir-Rules')))
+ function savePreset(){
+  const p=activePreset(),key=group.value
+  return persist(next=>{
+   if(!p){next[key]=draft[key];return}
+   const i=next.presets.findIndex(x=>x.id===key)
+   if(i<0)next.presets.push(p)
+   else next.presets[i]=p
+  },p?'预设已保存':'规则已保存')
+ }
+ intro.append(picker)
+ row(intro,button('导入预设',()=>picker.click()),button('导出预设',()=>{
+  const p=activePreset()
+  download({format:'memoir-rules-1',name:p?.name,userOnly:p?.userOnly,rules:current()},'Memoir-Rules')
+ }))
+ intro.append(button('保存当前预设',savePreset,true))
+ editor.append(list,button('保存清洗规则',savePreset,true))
  sample.oninput=schedule;stage.onchange=speaker.onchange=test
  row(lab,button('试跑草稿',test),button('读取所选来源最近一楼',()=>{
   const m=messages().filter(x=>sourceOf(x)===speaker.value&&!x.is_system).at(-1)
@@ -1870,14 +2004,27 @@ async function rulesPanel(epoch){
  }))
  lab.append(report,result,trace)
  const footer=make('div','rules-footer')
- const save=button('保存全部规则',async()=>{
-  const snapshot=fmt([draft.global,draft.local,draft.presets,draft.bindings,draft.localBindings])
-  const response=await rpc('saveRules',{scope,...draft}).catch(e=>{status.textContent=e.message;throw e})
-  draft.rulesVersion=response.rulesVersion
-  if(snapshot===fmt([draft.global,draft.local,draft.presets,draft.bindings,draft.localBindings]))ruleDrafts.delete(scope)
-  status.textContent=snapshot===fmt([draft.global,draft.local,draft.presets,draft.bindings,draft.localBindings])?'规则已保存':'有未保存的改动'
- },true)
- footer.append(status,button('放弃修改',()=>{if(!ruleDrafts.has(scope)||confirm('放弃未保存的规则？')){ruleDrafts.delete(scope);return show('rules')}}),save);main.append(footer)
+ async function persist(change,label,after){
+  if(saving)throw Error('正在保存，请稍候')
+  const next=structuredClone(saved)
+  change(next)
+  const snapshot=structuredClone(next)
+  saving=true
+  try{
+   const response=await rpc('saveRules',{scope,...snapshot})
+   Object.assign(saved,snapshot,{rulesVersion:response.rulesVersion})
+   draft.rulesVersion=response.rulesVersion
+   after?.()
+   const comparable=d=>fmt([d.global,d.local,[...d.presets].sort((a,b)=>a.id.localeCompare(b.id)),...[d.bindings,d.localBindings].map(v=>Object.entries(v).sort())])
+   const pending=comparable(draft)!==comparable(saved)
+   if(!pending)ruleDrafts.delete(scope)
+   else ruleDrafts.set(scope,{draft,saved,id:group.value})
+   status.textContent=label+(pending?' · 还有未保存的改动':'')
+   globalThis.toastr?.success(label,'拾忆')
+  }catch(e){status.textContent=e.message;throw e}
+  finally{saving=false}
+ }
+ footer.append(status,button('放弃修改',()=>{if(!ruleDrafts.has(scope)||confirm('放弃未保存的规则？')){ruleDrafts.delete(scope);return show('rules')}}));main.append(footer)
  if(ruleDrafts.has(scope))status.textContent='有未保存的改动'
  refresh(ruleDrafts.get(scope)?.id);await test()
 }
@@ -1938,14 +2085,17 @@ async function sitePanel(c,admin,scopes,epoch){
  c=draft.c;scopes=draft.scopes
  const bar=make('div','mm-sub'),box=make('div'),footer=make('div','rules-footer'),status=make('p','','全局设置')
  main.append(bar,box,footer)
+ const groups=[['llm','LLM'],['embedding','向量']]
+ const forPurpose=purpose=>[...savedSites.values()].filter(s=>(s.purpose||'llm')===purpose)
+ const embedProtocol=[['embed','OpenAI 兼容 Embedding']]
  const protocols=[['openai','OpenAI 兼容'],['gemini','Gemini 原生'],['anthropic','Anthropic 原生']]
  const stProfiles=ctx().extensionSettings?.connectionManager?.profiles||[]
  let flush=()=>{}
  draft.changes??=new Set()
  function dirty(id=draft.screen){draft.changes.add(id);draft.dirty=true;status.textContent='草稿未保存'}
- function field(box,label,obj,key,type='text',opts=[]){
+ function field(box,label,obj,key,type='text',opts=[],module){
   const el=input(box,label,obj[key]??'',type,opts)
-  el.addEventListener('input',()=>{obj[key]=el.value;dirty(obj.id||draft.screen)})
+  el.addEventListener('input',()=>{obj[key]=el.value;dirty(module||obj.id||draft.screen)})
   return el
  }
  function pickSite(s,root){
@@ -1954,7 +2104,7 @@ async function sitePanel(c,admin,scopes,epoch){
   el.open=draft.open===s.id
   const name=field(el,'站点名称',s,'name')
   name.oninput=()=>{header.textContent=name.value||'新站点'}
-  const kind=field(el,'默认协议',s,'kind','select',protocols)
+  const kind=field(el,'默认协议',s,'kind','select',s.purpose==='embedding'?[['openai','OpenAI 兼容 Embedding']]:protocols)
   const url=field(el,'API 根地址（含版本路径）',s,'url')
   url.placeholder='https://example.com/v1'
   const key=field(el,s.hasKey?'密钥 · 留空沿用，输入 - 清除':'密钥',s,'key','password')
@@ -1970,22 +2120,25 @@ async function sitePanel(c,admin,scopes,epoch){
   }))
  }
  function sites(){
-  const root=card(box,'站点管理','保存后可在「模型预设」中选用此站点。多个预设可以共用地址和密钥。复制站点不复制密钥。')
-  if(!admin){root.append(make('p','','非管理员请使用酒馆连接。'));return}
-  root.append(button('＋ 新建站点',()=>{
-   const s={id:newKey(),name:'站点 '+(c.sites.length+1),kind:'openai',url:''}
-   c.sites.unshift(s);draft.open=s.id;dirty(s.id);draw('sites')
-  },true))
-  for(const s of c.sites)pickSite(s,root)
+  for(const [purpose,label] of groups){
+   const root=card(box,label+' 站点',purpose==='llm'?'用于填表和小总结。复制站点时不复制密钥。':'仅用于向量化和语义检索，支持 OpenAI 兼容 Embedding。')
+   if(!admin){root.append(make('p','','仅管理员可管理外部站点。'));continue}
+   const items=c.sites.filter(s=>(s.purpose||'llm')===purpose)
+   root.append(button('＋ 新建'+label+'站点',()=>{
+    const s={id:newKey(),name:label+'站点 '+(items.length+1),purpose,kind:'openai',url:''}
+    c.sites.unshift(s);draft.open=s.id;dirty(s.id);draw('sites')
+   },true))
+   for(const s of items)pickSite(s,root)
+  }
  }
- function createPreset(){
-  const site=savedSites.size===1?savedSites.values().next().value:null
-  const p={id:newKey(),name:'模型预设 '+(c.profiles.length+1),model:'',siteId:site?.id,kind:site?.kind||(savedSites.size?'':'st'),followProtocol:!!site}
+ function createPreset(purpose,label){
+  const sites=forPurpose(purpose),vector=purpose==='embedding'
+  const site=sites.length===1?sites[0]:null
+  if(vector&&!sites.length)throw Error('请先在「站点」保存一个向量站点')
+  const p={id:newKey(),name:label+'预设 '+(c.profiles.filter(x=>(x.kind==='embed')===vector).length+1),model:'',siteId:site?.id,kind:vector?'embed':site?.kind||(sites.length?'':'st'),followProtocol:!vector&&!!site}
   c.profiles.unshift(p);draft.open=p.id;dirty(p.id);draw('profiles')
  }
  function presets(){
-  const root=card(box,'模型预设','选好站点后，点「拉取模型」查看列表，或直接填写模型 ID。点星标保存收藏。测试使用已保存的预设，可能计费。')
-  root.append(button('＋ 新建预设',createPreset,true))
   const lists=new Map()
   function modelPicker(sub,p,selected,el){
    const model=field(sub,'模型 ID',p,'model')
@@ -2062,22 +2215,29 @@ async function sitePanel(c,admin,scopes,epoch){
     }finally{pull.textContent='拉取模型'}
    }
   }
-  for(const p of c.profiles){
+  for(const [purpose,label] of groups){
+   const vector=purpose==='embedding',sites=forPurpose(purpose)
+   const root=card(box,label+' 模型预设',vector?'先保存向量站点，选择 Embedding 模型。维度可留空。':'点「拉取模型」查看列表，或手填模型 ID。测试已保存的预设可能计费。')
+   root.append(button('＋ 新建'+label+'预设',()=>createPreset(purpose,label),true))
+   for(const p of c.profiles.filter(x=>(x.kind==='embed')===vector))presetEditor(root,p,sites,vector)
+  }
+  function presetEditor(root,p,sites,vector){
    const el=make('details'),summary=make('summary','',p.name)
    el.append(summary);el.open=p.id===draft.open;root.append(el)
    const name=field(el,'预设名称',p,'name')
    name.oninput=()=>{summary.textContent=name.value}
-   const choices=[['','酒馆连接配置'],...[...savedSites.values()].map(s=>[s.id,s.name])]
-   if(!p.kind)choices.unshift(['-','请选择站点'])
-   const site=input(el,'站点',!p.kind?'-':p.kind==='st'?'':p.siteId,'select',choices)
-   if(!p.kind)site.options[0].disabled=true
+   const choices=[...(vector?[]:[['','酒馆连接配置']]),...sites.map(s=>[s.id,s.name])]
+   const waiting=!p.kind||vector&&!p.siteId
+   if(waiting)choices.unshift(['-','请选择站点'])
+   const site=input(el,'站点',waiting?'-':p.kind==='st'?'':p.siteId,'select',choices)
+   if(waiting)site.options[0].disabled=true
    const sub=make('div');el.append(sub)
    let params=()=>{}
 
    function render(){
     sub.replaceChildren()
     lists.delete(p.id)
-    if(!p.kind)return
+    if(!p.kind||site.value==='-')return
     const selected=savedSites.get(site.value)
     if(site.selectedIndex<0){sub.append(make('p','','站点不存在，请重新选择。'));return}
     if(!selected){
@@ -2087,7 +2247,7 @@ async function sitePanel(c,admin,scopes,epoch){
      if(!which.value)sub.append(make('p','','请先在酒馆连接管理器中保存或选择有效连接。'))
     }else{
      p.siteId=selected.id
-     const kind=input(sub,'模型协议',p.kind==='embed'?'embed':p.followProtocol?'follow':p.kind,'select',[['follow','跟随站点 · '+selected.kind],...protocols,['embed','OpenAI 兼容 Embedding']])
+     const kind=input(sub,'模型协议',p.kind==='embed'?'embed':p.followProtocol?'follow':p.kind,'select',vector?embedProtocol:[['follow','跟随站点 · '+selected.kind],...protocols])
      kind.onchange=()=>{
       try{params()}catch(e){kind.value=p.kind==='embed'?'embed':p.followProtocol?'follow':p.kind;notify(e);return}
       p.followProtocol=kind.value==='follow'
@@ -2116,12 +2276,12 @@ async function sitePanel(c,admin,scopes,epoch){
    }
    site.onchange=()=>{
     try{params()}catch(e){site.value=p.siteId||'';notify(e);return}
-    p.kind=savedSites.get(site.value)?.kind||'st'
-    p.followProtocol=p.kind!=='st';p.model='';dirty(p.id);render()
+    p.kind=vector?'embed':savedSites.get(site.value)?.kind||'st'
+    p.followProtocol=!vector&&p.kind!=='st';p.model='';dirty(p.id);render()
    }
    render()
    const test=make('p')
-   row(el,button('保存预设',()=>{if(!p.kind||site.selectedIndex<0)throw Error('请先选择站点');params();return save('profiles',p)},true),button('测试已保存预设',async()=>{
+   row(el,button('保存预设',()=>{if(!p.kind||site.selectedIndex<0||site.value==='-')throw Error('请先选择站点');params();return save('profiles',p)},true),button('测试已保存预设',async()=>{
     const saved=(await rpc('config')).config.profiles.find(x=>x.id===p.id)
     if(!saved)throw Error('请先保存预设')
     test.textContent='正在测试…'
@@ -2148,32 +2308,38 @@ async function sitePanel(c,admin,scopes,epoch){
   const values=inherit?scopes[level==='card'?0:1]:c
   for(const k of ['assign','period','delay','plans'])values[k]??={}
   for(const k of [...kinds,'embedding']){
+   const module='bind:'+level+':'+k
+   const saveOne=button('保存'+names[k]+'绑定',()=>save('bind',null,false,module))
    const name=c.profiles.find(p=>p.id===parent.assign[k])?.name||'停用'
    const choices=[...(inherit?[['','跟随上级 · '+name]]:[]),[inherit?'off':'','停用'],...presetOptions(c,k)]
    const el=input(root,names[k],values.assign[k]===null?'off':values.assign[k],'select',choices)
-   el.onchange=()=>{values.assign[k]=el.value==='off'?null:el.value;dirty();if(!inherit)delete c.overrides[k]}
-   if(k==='embedding')continue
+   el.onchange=()=>{values.assign[k]=el.value==='off'?null:el.value;dirty(module);if(!inherit)delete c.overrides[k]}
+   if(k==='embedding'){root.append(saveOne);continue}
    if(inherit){
-    field(root,'提示词方案',values.plans,k,'select',[['','跟随上级'],...planOptions(plans,k)])
+    field(root,'提示词方案',values.plans,k,'select',[['','跟随上级'],...planOptions(plans,k)],module)
     for(const [f,label] of [['period','周期（楼）'],['delay','顺延（楼）']]){
      const n=input(root,label,values[f][k],'number')
      n.min=f==='delay'?0:1;n.placeholder='跟随上级 · '+parent[f][k]
-     n.oninput=()=>{values[f][k]=n.value===''?'':Number(n.value);dirty()}
+     n.oninput=()=>{values[f][k]=n.value===''?'':Number(n.value);dirty(module)}
     }
    }else{
     const d=fold(root,names[k]+' · 补充提示词')
-    field(d,'追加内容',c.extra,k,'area')
-    if(Object.keys(c.overrides?.[k]||{}).length)d.append(button('清除旧任务参数覆盖',()=>{delete c.overrides[k];dirty();draw('bind')}))
+    field(d,'追加内容',c.extra,k,'area',[],module)
+    if(Object.keys(c.overrides?.[k]||{}).length)d.append(button('清除旧任务参数覆盖',()=>{delete c.overrides[k];dirty(module);draw('bind')}))
    }
+   root.append(saveOne)
   }
  }
  function advanced(){
   const root=card(box,'检索与保护','在这里设置评分参数、全局词典和表格保护字段。')
   const locks=input(root,'锁定路径 · 每行一条',c.locks.join('\n'),'area')
-  const dict=field(root,'词典',c,'dict','area')
-  const opts=input(root,'评分参数 · JSON',fmt({min:42,detail:46,sim:.35,limit:25,graph:true,prf:true,weights:defaults,...c.options}),'area')
-  flush=()=>{c.locks=locks.value.split('\n').filter(Boolean);c.options=parseJSON(opts.value)}
-  locks.oninput=opts.oninput=()=>{dirty();try{flush()}catch{}}
+  locks.oninput=()=>{c.locks=locks.value.split('\n').filter(Boolean);dirty('more:locks')}
+  root.append(button('保存锁定路径',()=>save('more',null,false,'more:locks')))
+  field(root,'词典',c,'dict','area',[],'more:dict')
+  root.append(button('保存词典',()=>save('more',null,false,'more:dict')))
+  const opts=input(root,'评分参数 · JSON',draft.optionsText??fmt({min:42,detail:46,sim:.35,limit:25,graph:true,prf:true,weights:defaults,...c.options}),'area')
+  opts.oninput=()=>{draft.optionsText=opts.value;dirty('more:options')}
+  root.append(button('保存评分参数',()=>save('more',null,false,'more:options')))
   if(!admin)return
   const server=card(box,'后端更新','拾忆单独的更新开关。酒馆自己的服务器插件更新设置仍然有效。')
   const note=make('p');server.append(note)
@@ -2194,11 +2360,13 @@ async function sitePanel(c,admin,scopes,epoch){
   if(['bind','more'].includes(key))footer.append(button(key==='bind'?'保存任务绑定':'保存高级设置',()=>{flush();return save(key)},true))
   status.textContent=draft.dirty?'草稿未保存':'设置'
  }
- async function save(section,item,remove=false){
+ async function save(section,item,remove=false,module){
   if(draft.busy)throw Error('正在保存，请稍候')
   if(current.chat&&!same(current.chat))throw Error('请重新进入设置')
   const snap=fmt(item),id=item?.id
   const payload={section,item,remove,siteMode:true,...current}
+  if(module)payload.module=module
+  if(section==='more'&&(!module||module==='more:options')&&draft.optionsText!=null)c.options=parseJSON(draft.optionsText)
   if(section==='bind'){
    payload.config={assign:c.assign,extra:c.extra,overrides:c.overrides}
    if(current.chat)payload.prefs=scopes.map(pref=>({...pref,assign:Object.fromEntries(Object.entries(pref.assign||{}).map(([k,v])=>[k,v===null?'off':v]))}))
@@ -2216,14 +2384,17 @@ async function sitePanel(c,admin,scopes,epoch){
     if(remove){list.splice(index,1);draft.saved.delete(id);draft.open=null}
     else{list[index]=result.config[section].find(x=>x.id===id);draft.saved.add(id);draft.open=id}
    }
-   if(!item||snap===fmt(item))draft.changes.delete(id||section)
+   if(module)draft.changes.delete(module)
+   else if(!item){
+    for(const key of draft.changes)if(key===section||key.startsWith(section+':'))draft.changes.delete(key)
+   }else if(snap===fmt(item))draft.changes.delete(id)
    draft.dirty=draft.changes.size>0
    const label=({sites:'站点',profiles:'预设',bind:'任务绑定',more:'高级设置'})[section]+(remove?'已删除':'已保存')
    if(epoch===pageId){draw(draft.screen);status.textContent=label}
    globalThis.toastr?.success(label,'拾忆')
    if(current.chat&&same(current.chat)&&result){
     const conf=effective(result.config,result.scopes),em=conf.profiles.find(p=>p.id===conf.assign.embedding)
-    if(em&&(section==='bind'||em.id===id||em.siteId===id))void sync(true).catch(notify)
+    if(em&&(section==='bind'&&(!module||module.endsWith(':embedding'))||em.id===id||em.siteId===id))void sync(true).catch(notify)
    }
   }finally{draft.busy=false}
  }
@@ -2424,7 +2595,7 @@ async function healthPanel(s,epoch){
  let visible=0
  for(const [a,b] of need)for(let i=a;i<=b;i++){
   const m=messages()[i]
-  if(m&&!m.is_system&&['ai','user'].includes(sourceOf(m)))visible++
+  if(m&&!m.is_system)visible++
  }
  if(visible&&ctx().chatMetadata.memoirHide!==false)result.notes.push({title:'已总结正文仍可见',level:'提醒',view:'overview',detail:visible+' 楼待隐藏，可在概览检查并应用。'})
  if(epoch!==pageId)return
