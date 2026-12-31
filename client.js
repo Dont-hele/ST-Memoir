@@ -1,0 +1,425 @@
+// ST-Memoir | 拾忆
+const VERSION='0.1.0-alpha.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const names={table:'增量填表',small:'事件与细节',large:'故事线',embedding:'向量化'}
+const defaults={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
+const active=new Set(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
+let cache={},timer,view='overview',generation=0,pageId=0
+const messages=()=>ctx().chat.filter(m=>!m.is_system&&typeof m.mes==='string'&&m.mes.trim())
+function identity(){
+ const c=ctx(),name=c.getCurrentChatId()
+ if(!name)throw Error('请先打开聊天')
+ const prefix=(c.groupId?'g:'+c.groupId:'c:'+c.characters[c.characterId]?.avatar)+'/'
+ return {chat:prefix+(c.chatMetadata.integrity||name),alias:prefix+name,parent:c.chatMetadata.main_chat?prefix+c.chatMetadata.main_chat:''}
+}
+function same(id){try{return identity().chat===id}catch{return false}}
+function notify(e){console.warn('[拾忆]',e.message);globalThis.toastr?.warning(e.message||'操作失败','拾忆')}
+async function rpc(action,args={}){
+ const res=await fetch('/api/plugins/st-memoir/rpc',{method:'POST',headers:ctx().getRequestHeaders(),body:JSON.stringify({...args,action})})
+ if(res.status===404)throw Error('未连接后端。请在 plugins 安装 ST-Memoir-Server 并启用服务端插件后重启酒馆。')
+ const r=await res.json()
+ if(!res.ok)throw Error(r.error||'操作失败')
+ return r
+}
+const memo=new WeakMap()
+function fingerprint(m){
+ const t=JSON.stringify([m.name,m.is_user,m.mes])
+ if(memo.get(m)?.t===t)return memo.get(m).id
+ let x=2166136261,y=0
+ for(let i=0;i<t.length;i++){x=Math.imul(x^t.charCodeAt(i),16777619);y=Math.imul(y,31)+t.charCodeAt(i)|0}
+ const id=x+':'+y+':'+t.length
+ memo.set(m,{id,t});return id
+}
+async function sync(){
+ const id=identity(),ms=messages()
+ if(!ms.length)throw Error('聊天暂无有效楼层，请等待加载完成或先发送消息')
+ const state=await rpc('sync',{...id,hashes:ms.map(fingerprint)})
+ if(!same(id.chat))throw Error('聊天已切换，请重新打开')
+ return {...id,...state}
+}
+async function viaST(chat,job){
+ let text='',last=0
+ try{
+  const response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,[{role:'user',content:job.prompt}],job.max||4096,{extractData:true,includePreset:false,stream:job.stream!==false})
+  if(typeof response==='function'){
+   for await(const chunk of response()){
+    text=chunk.text
+    if(Date.now()-last>500){last=Date.now();await rpc('progress',{chat,id:job.id,text})}
+   }
+  }else text=response?.content??''
+  await rpc('progress',{chat,id:job.id,text})
+  await rpc('repair',{chat,id:job.id,text})
+ }catch(e){await rpc('fail',{chat,id:job.id}).catch(()=>{});notify(e)}
+}
+async function start(state,kind,end){
+ const {chat,revision}=state
+ if(!same(chat))throw Error('聊天已切换')
+ const lo=Math.max(1,state.until[kind]+1-(kind==='table'?5:0))
+ const slice=kind==='large'?[]:messages().slice(lo-1,end).map((m,i)=>({floor:lo+i,name:m.name,text:m.mes}))
+ const r=await rpc('start',{chat,kind,revision,end,messages:slice})
+ if(r.prompt)void viaST(chat,r)
+ return r.id
+}
+async function maintain(manual=false){
+ if(!manual&&!ctx().chatMetadata.memoirAuto)return
+ const {chat}=identity()
+ if(active.has(chat))return
+ active.add(chat)
+ try{
+  const {config:c}=await rpc('config')
+  for(let i=0;i<60&&same(chat);i++){
+   if(!manual&&!ctx().chatMetadata.memoirAuto)break
+   const s=await sync()
+   const tasks=['table','small','large'].filter(k=>c.assign[k]&&s.until[k]+c.period[k]<=(k==='large'?s.until.small:s.len))
+   if(!tasks.length)break
+   const results=await Promise.allSettled(tasks.map(async k=>{
+    const id=await start(s,k,s.until[k]+c.period[k])
+    for(let j=0;j<1200;j++){
+     await sleep(1000)
+     const row=(await rpc('logs',{chat})).find(l=>l.id===id)
+     if(row?.status==='done')return
+     if(!['running','browser'].includes(row?.status))throw Error(row?.error||'后台任务中止')
+    }
+    throw Error('等待超时，请检查任务日志')
+   }))
+   const error=results.find(x=>x.status==='rejected')
+   if(error)throw error.reason
+  }
+ }finally{active.delete(chat)}
+}
+async function extract(pattern,query){
+ if(!pattern)return ''
+ const url=URL.createObjectURL(new Blob(['onmessage=e=>{const m=new RegExp(e.data[0],"mu").exec(e.data[1]);postMessage(m?.slice(1).join(" ")||"")}'],{type:'text/javascript'}))
+ const w=new Worker(url)
+ try{return await new Promise(r=>{w.onmessage=e=>r(e.data);w.onerror=()=>r('');setTimeout(()=>r(''),200);w.postMessage([pattern,query])})}
+ finally{w.terminate();URL.revokeObjectURL(url)}
+}
+globalThis.stMemoirContext=async(core,size,abort,type)=>{
+ const id=++generation
+ cache={}
+ if(!ctx().chatMetadata.memoirOn||['quiet','impersonate'].includes(type))return
+ try{
+  const s=await sync(), c=ctx()
+  const available=messages().slice(0,type==='swipe'?-1:undefined)
+  if(type==='swipe'&&Object.values(s.until).some(x=>x>available.length))return
+  const q=available.slice(-3).map(m=>m.name+' '+m.mes).join('\n')
+  if(!q)return
+  const ex=await extract(c.chatMetadata.memoirPattern,q)
+  const r=await rpc('recall',{chat:s.chat,revision:s.revision,query:q+(ex?'\n'+ex:'')})
+  if(!same(s.chat)||id!==generation)return
+  cache={chat:s.chat,...r}
+  if(r.warning)globalThis.toastr?.warning(r.warning,'拾忆')
+  if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>5){
+   const cutoff=Math.min(r.until.small-5,available.length-5)
+   if(cutoff<=0)return
+   const valid=available.slice(0,cutoff).every((m,i)=>core[i]&&!core[i].is_system&&(core[i].original_mes??core[i].mes)===m.mes)
+   if(valid)core.splice(0,cutoff)
+  }
+ }catch(e){notify(e)}
+}
+function reg(name,key){
+ const c=ctx(),handler=()=>cache.chat&&same(cache.chat)&&ctx().chatMetadata.memoirOn?cache[key]||'':''
+ if(c.registerMacro)c.registerMacro(name,handler,'拾忆 · '+name)
+ else c.macros.register(name,{handler,description:'拾忆 · '+name})
+}
+const make=(tag,cls='',value)=>{
+ const el=document.createElement(tag)
+ if(cls)el.className=cls
+ if(value!=null)el.textContent=value
+ return el
+}
+const win=make('dialog','memoir'),head=make('header'),tabs=make('nav'),main=make('div','memoir-main')
+function button(label,fn,primary=false){
+ const el=make('button',primary?'strong':'',label)
+ el.type='button'
+ el.onclick=async()=>{
+  el.disabled=true
+  try{await fn()}catch(e){notify(e);if(win.open)main.prepend(make('p','warn',e.message))}
+  finally{el.disabled=false}
+ }
+ return el
+}
+function input(parent,label,value='',type='text',choices=[]){
+ const f=make('label'),el=make(type==='area'?'textarea':type==='select'?'select':'input')
+ f.append(make('span','',label))
+ if(type==='select')for(const [id,name] of choices)el.add(new Option(name,id))
+ else if(type==='checkbox')el.checked=!!value
+ else if(type!=='area')el.type=type
+ if(type==='area')el.rows=6
+ if(type!=='checkbox')el.value=value??''
+ if(type==='password')el.autocomplete='new-password'
+ if(type==='checkbox')f.className='check'
+ f.append(el);parent.append(f);return el
+}
+function row(parent,...children){const d=make('div','row');d.append(...children);parent.append(d)}
+function card(parent,title,body){
+ const el=make('section')
+ if(title)el.append(make('h4','',title))
+ if(body)el.append(make('p','',body))
+ parent.append(el);return el
+}
+function download(obj,name){
+ const blob=URL.createObjectURL(new Blob([fmt(obj)],{type:'application/json'}))
+ const a=make('a');a.href=blob;a.download=name+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(blob),2000)
+}
+function parseJSON(text){try{return JSON.parse(text)}catch{throw Error('JSON 格式有误，请检查引号与逗号')}}
+async function show(which=view){
+ clearTimeout(timer)
+ const epoch=++pageId
+ view=which
+ if(!win.open)win.showModal()
+ for(const b of tabs.children)b.classList.toggle('current',b.dataset.key===which)
+ main.replaceChildren(make('p','','正在读取…'));main.scrollTop=0
+ try{
+  const {ver,config,admin}=await rpc('config')
+  if(epoch!==pageId)return
+  if(ver!==VERSION)throw Error('版本不同，请同时更新前后端。前端 '+VERSION+' · 后端 '+ver)
+  main.replaceChildren()
+  if(which==='settings')return settings(config,admin)
+  if(which==='demo'){
+   const box=card(main,'离线试用 · 4 条示例切片','小林在车站包扎伤口，手帕上的刺绣和站外的末班车分别记在两条细节里。试试只问刺绣，或搜索「大雾」。不会读取聊天或调用模型。')
+   const q=input(box,'测试查询','银白莲花')
+   const result=make('div');main.append(result)
+   async function preview(){
+    const r=await rpc('demo',{query:q.value})
+    result.replaceChildren()
+    const output=card(result,r.chosen.length+' 个事件 · '+r.chosen.reduce((n,c)=>n+c.details.length,0)+' 条细节','以下是召回宏将提供的 YAML。')
+    output.append(make('pre','',r.yaml||'没有命中'))
+    const d=make('details');d.append(make('summary','','查看评分依据'),make('pre','',fmt(r.channels)));output.append(d)
+   }
+   box.append(button('本地检索',preview,true))
+   return await preview()
+  }
+  const s=await sync(),chat=s.chat,m=ctx().chatMetadata
+  if(epoch!==pageId)return
+  if(which==='overview'){
+   const c=card(main,'当前聊天　·　'+s.len+' 楼','前端 '+VERSION+'　后端 '+ver+'\n'+s.index)
+   const counts=make('div','counts')
+   s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','故事线'][i]);b.prepend(make('b','',v));counts.append(b)})
+   c.append(counts)
+   const f=card(main,'记忆开关','把 {{memory_table}} 与 {{memory_recall}} 分别放进预设。前者插入表格，后者插入最多 25 个事件。')
+   const on=input(f,'启用召回',m.memoirOn,'checkbox')
+   const hide=input(f,'隐藏已总结原文，保留 5 楼',m.memoirHide,'checkbox')
+   const auto=input(f,'自动维护（会从首楼补齐历史）',m.memoirAuto,'checkbox')
+   const re=input(f,'可选提取正则 · 留空关闭，读取捕获组',m.memoirPattern)
+   f.append(button('保存本聊天设置',()=>{
+    if(!same(chat))throw Error('聊天已切换')
+    if(auto.checked&&!m.memoirAuto&&!confirm('将按任务周期把当前聊天素材发送给已配置的模型并补齐历史，可能产生费用。继续？'))return
+    if(hide.checked&&!m.memoirHide&&!confirm('请先确认预设已加入记忆宏。开启后仅从生成请求中隐藏已总结的旧楼层。'))return
+    if(re.value)new RegExp(re.value,'mu')
+    Object.assign(m,{memoirOn:on.checked,memoirAuto:auto.checked,memoirPattern:re.value,memoirHide:hide.checked})
+    ctx().saveMetadataDebounced()
+    globalThis.toastr?.success('当前聊天设置已保存','拾忆')
+   },true))
+   const due=['table','small','large'].filter(k=>config.assign[k]).map(k=>names[k]+' '+Math.max(0,Math.floor(((k==='large'&&!config.assign.small?s.until.small:s.len)-s.until[k])/config.period[k]))+' 批')
+   const task=card(main,'任务进度','点击单项只执行下一批，未满周期也可手动执行。模型会收到对应文本。'+(due.length?'\n补齐历史预计调用（未计重试与向量）\n'+due.join(' · '):'请在「连接」里绑定任务。'))
+   for(const k of ['table','small','large']){
+    const last=Math.min(k==='large'?s.until.small:s.len,s.until[k]+config.period[k])
+    const b=button(names[k]+' · 已到 '+s.until[k]+' 楼'+(last>s.until[k]?' → '+last:''),async()=>{
+     if(!config.assign[k])throw Error('请先到「连接」绑定模型')
+     await start(s,k,last);await show('logs')
+    })
+    b.disabled=last<=s.until[k];task.append(b)
+   }
+   row(task,button('补齐所有完整周期',async()=>{
+    if(!confirm('批量总结历史会调用 API。确定继续？'))return
+    void maintain(true).catch(notify);await show('logs')
+   }),button('重建缺失向量',async()=>{await rpc('build',{chat});await show()}))
+   if(s.fork!==null)task.append(make('p','','已复制分支前 '+s.fork+' 楼有效批次'))
+  }else if(which==='logs')await logs(chat,epoch)
+  else if(which==='library')await library(chat,s,epoch)
+  else if(which==='record')await record(chat,config,epoch)
+ }catch(e){if(epoch===pageId)main.replaceChildren(make('p','warn',e.message),button('重试',()=>show()))}
+}
+
+function settings(c,admin){
+ const profiles=ctx().extensionSettings?.connectionManager?.profiles||[]
+ const form=card(main,'连接中心','密钥保存在酒馆用户目录。外部接口接收相应的正文或向量化文本。请使用可信接口。'+(admin?'':' 非管理员限用酒馆连接。'))
+ const list=make('div'),refs=[]
+ form.append(list)
+ const bindings=card(main,'任务绑定','三个任务独立运行。填表额外读取前 5 楼，只有本批允许更新。')
+ const selects={},periods={},extra={}
+ function choices(){
+  for(const [key,el] of Object.entries(selects)){
+   const old=el.dataset.ready?el.value:c.assign[key]||''
+   el.dataset.ready='1'
+   el.replaceChildren(new Option('停用',''))
+   for(const r of refs)if((key==='embedding')===(r.kind.value==='embed'))el.add(new Option(r.name.value,r.id))
+   el.value=old
+   if(el.selectedIndex<0)el.selectedIndex=0
+  }
+ }
+ function add(p){
+  const item=make('details')
+  item.open=!p.id
+  item.append(make('summary','',p.name||'新连接'))
+  const name=input(item,'连接名称',p.name||'我的连接')
+  const kind=input(item,'协议',p.kind||'st','select',[['st','酒馆连接配置'],...(admin?[['openai','OpenAI 兼容'],['gemini','Gemini 原生'],['anthropic','Anthropic 原生'],['embed','OpenAI 兼容 Embedding']]:[])])
+  const local=make('div'),remote=make('div')
+  item.append(local,remote)
+  const st=input(local,'酒馆连接 · 调用时需保持页面打开',p.model,'select',profiles.map(x=>[x.id,x.name]))
+  if(!p.model&&profiles.length)st.selectedIndex=0
+  const url=input(remote,'API 根地址（含版本路径）',p.url)
+  const key=input(remote,p.hasKey?'密钥 · 留空保留，输入 - 清除':'密钥',null,'password')
+  const model=input(remote,'模型 ID',p.kind==='st'?'':p.model)
+  const options=input(item,'参数 · JSON',fmt(Object.fromEntries(Object.entries({stream:true,max:4096,timeout:180,retries:0,...p}).filter(([k])=>['stream','max','temperature','timeout','retries','dimensions','batch','queryPrefix','docPrefix'].includes(k)))),'area')
+  const ref={id:p.id||('c'+Date.now()+Math.floor(Math.random()*1000)),name,kind,read:()=>{
+   const opt=parseJSON(options.value)
+   return {...opt,name:name.value,id:ref.id,kind:kind.value,url:kind.value==='st'?'':url.value.trim(),key:key.value,model:kind.value==='st'?st.value:model.value.trim()}
+  }}
+  refs.push(ref)
+  function update(){
+   local.hidden=kind.value!=='st';remote.hidden=!local.hidden
+   url.placeholder=({openai:'https://api.openai.com/v1',gemini:'https://generativelanguage.googleapis.com/v1beta',anthropic:'https://api.anthropic.com/v1',embed:'https://api.openai.com/v1'})[kind.value]||''
+   choices()
+  }
+  kind.onchange=update;name.onchange=choices;update()
+  row(item,button('测试已保存连接',async()=>{
+   if(kind.value==='st'){
+    const data=await ctx().ConnectionManagerRequestService.sendRequest(st.value,[{role:'user',content:'Reply OK only'}],128,{stream:false,extractData:true,includePreset:false})
+    if(!data?.content)throw Error('未收到正文')
+    item.append(make('p','',data.content.slice(0,200)))
+   }else item.append(make('p','',(await rpc('test',{profile:ref.id})).text))
+  }),button('移除',()=>{refs.splice(refs.indexOf(ref),1);item.remove();choices()}))
+  list.append(item)
+ }
+ c.profiles.forEach(add)
+ form.append(button('＋ 新建连接',()=>add({})))
+ for(const [k,n] of Object.entries(names)){
+  selects[k]=input(bindings,n,c.assign[k],'select')
+  if(k!=='embedding'){
+   periods[k]=input(bindings,'周期（楼）',c.period[k],'number')
+   extra[k]=input(bindings,'补充提示词',c.extra?.[k])
+  }
+ }
+ choices()
+ const more=card(main,'高级设置','可选参数。每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
+ const dict=input(more,'词典',c.dict,'area')
+ const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
+ const overrides=input(more,'任务覆盖 · table / small / large',fmt(c.overrides||{}),'area')
+ const options=input(more,'评分参数 · budget 为总字符上限，0 不限',fmt({min:42,detail:46,sim:.35,limit:25,budget:0,graph:true,prf:true,weights:defaults,...c.options}),'area')
+ const save=button('保存全部连接与参数',async()=>{
+  const cfg={profiles:refs.map(r=>r.read()),period:{},extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:parseJSON(overrides.value),options:parseJSON(options.value)}
+  for(const k in selects){
+   cfg.assign[k]=selects[k].value
+   if(periods[k]){cfg.period[k]=+periods[k].value;cfg.extra[k]=extra[k].value}
+  }
+  if(cfg.profiles.some(p=>!p.model||p.kind!=='st'&&!p.url))throw Error('请填写连接地址和模型')
+  await rpc('save',{config:cfg});globalThis.toastr?.success('配置已保存','拾忆');await show()
+ },true)
+ save.classList.add('save');main.append(save)
+}
+async function library(chat,s,epoch){
+ const data=await rpc('data',{chat})
+ if(epoch!==pageId)return
+ const editor=card(main,'常驻表格 · 人物档案','按人物姓名分组。可自由增删层级。修改后保存，模型更新时会跳过锁定路径。')
+ const area=input(editor,'编辑 JSON · 注入自动转 YAML',fmt(data.table),'area')
+ area.rows=12
+ row(editor,button('保存表格',async()=>{
+  await rpc('table',{chat,value:parseJSON(area.value),previous:data.table,revision:s.revision})
+  await show()
+ },true),button('导出本聊天数据',()=>download(data,'Memoir')))
+ if(data.archived)editor.append(button('导出最近一次因改楼失效的批次',async()=>download(await rpc('archive',{chat}),'Memoir-Archive')))
+ const words=card(main,'本聊天词典','每行一条。示例 ALIAS|船长|老张 或 SYNONYM|身体状态|受伤|挂彩,负伤。')
+ const dict=input(words,'本地规则',data.localDict,'area')
+ words.append(button('保存聊天词典',async()=>{
+  await rpc('localDict',{chat,value:dict.value,previous:data.localDict})
+  await show()
+ }))
+ if(data.dictionary.length)words.append(make('pre','',data.dictionary.join('\n')))
+ const library=card(main,'事件、细节与故事线','编辑后只更新当前切片，已生成的其他摘要与故事线需另行核对。')
+ const q=input(library,'按 ID、标签或正文查找')
+ const list=make('div');library.append(list)
+ function render(){
+  list.replaceChildren()
+  const match=data.rows.filter(r=>JSON.stringify(r).includes(q.value)).reverse()
+  list.append(make('p','',match.length+' 条匹配，最多展示 100 条'))
+  for(const r of match.slice(0,100)){
+   const d=make('details')
+   d.append(make('summary','',r.id+'　'+r.content.slice(0,55)),make('pre','',fmt(r)))
+   d.ontoggle=()=>{
+    if(!d.open||d.dataset.editor)return
+    d.dataset.editor='1'
+    const body=input(d,'正文',r.content,'area'),tags=input(d,'标签 · JSON',fmt(r.tags),'area')
+    d.append(button('保存这条记忆',async()=>{
+     await rpc('edit',{chat,revision:s.revision,id:r.id,content:body.value,tags:parseJSON(tags.value),previous:r})
+     await show()
+    }))
+   }
+   list.append(d)
+  }
+ }
+ render();q.oninput=render
+}
+async function record(chat,c,epoch){
+ const original=await rpc('record',{chat})
+ if(epoch!==pageId)return
+ if(!original){card(main,'还没有真实召回','开启召回并在预设里加入宏后，正常生成一轮即可查看。');return}
+ const box=card(main,'重新试算','使用同一查询与本地向量，不发 API 请求。仅保留上次真实结果。')
+ const opt=input(box,'评分配置',fmt({min:42,detail:46,limit:25,weights:defaults,...original.opts}),'area')
+ const output=make('div');main.append(output)
+ function paint(r,trial){
+  output.replaceChildren()
+  if(trial){
+   const diff=(a,b)=>a.chosen.filter(x=>!b.chosen.some(y=>x.id===y.id)).map(x=>x.id).join('、')||'无'
+   card(output,'试算差异','新增 '+diff(r,original)+' · 移除 '+diff(original,r))
+  }
+  const n=r.chosen.reduce((sum,e)=>sum+e.details.length,0)
+  const text=card(output,r.chosen.length+' 个事件 · '+n+' 条细节 · 覆盖 '+r.coverage+' 楼',r.warning||'宏输出共 '+r.yaml.length+' 字符，不含表格。')
+  text.append(make('pre','',r.yaml||'没有相关事件'))
+  const score=card(output,'入选理由与落选记录','raw 中的数值为各路原始分和名次。direct / graph / prf 分别对应直接、扩散和反馈分。')
+  for(const item of [...r.chosen,...r.skipped]){
+   const d=make('details')
+   d.append(make('summary','',(item.out?'入选 ':'落选 ')+item.id+' · '+(item.final??item.score).toFixed(1)+'　'+item.item.content.slice(0,35)),make('pre','',fmt(item)));score.append(d)
+  }
+  const d=make('details');d.append(make('summary','','输入、反馈与四路候选'),make('pre','',fmt({query:r.query,expanded:r.expanded,channels:r.channels,table:r.table})));score.append(d)
+ }
+ row(box,button('重新试算',async()=>paint(await rpc('trial',{chat,opts:parseJSON(opt.value)}),true),true),button('真实结果',()=>paint(original,false)),button('导出记录',()=>download(original,'Memoir-Recall')))
+ paint(original,false)
+}
+async function logs(chat,epoch){
+ const arr=await rpc('logs',{chat})
+ if(epoch!==pageId)return
+ if(!arr.length){card(main,'暂无日志','到概览选择下一批任务，或开启自动维护。');return}
+ const body=card(main,'任务日志','按聊天保存最近 25 次任务。日志含本批原文，请勿公开分享。')
+ body.append(button('清除已结束日志',async()=>{
+  if(!confirm('删除本聊天已结束的任务日志？已入库记忆不受影响。'))return
+  await rpc('clearLogs',{chat});await show()
+ }))
+ const details=make('div');main.append(details)
+ let selected
+ async function pick(id){
+  selected=id;clearTimeout(timer)
+  const j=await rpc('log',{chat,id})
+  if(epoch!==pageId||selected!==id)return
+  const pending=['running','browser'].includes(j.status)
+  details.replaceChildren()
+  const detail=card(details,names[j.kind]+' · '+j.start+'–'+j.end+' 楼',j.error||j.status)
+  detail.append(make('pre','',fmt({model:j.model,firstMs:j.first,totalMs:j.ms,usage:j.usage,preview:j.preview})))
+  const edit=input(detail,'模型返回',j.output,'area');edit.readOnly=pending||j.status==='done'
+  const req=make('details');req.append(make('summary','','完整提示词'),make('pre','',j.prompt));detail.append(req)
+  if(!edit.readOnly)detail.append(button('重新解析并提交',async()=>{await rpc('repair',{chat,id,text:edit.value});await show()},true))
+  detail.append(button('导出日志',()=>download(j,'Memoir-Log')))
+  if(pending)timer=setTimeout(()=>pick(id).catch(notify),650)
+ }
+ for(const j of arr)body.append(button(names[j.kind]+' · '+j.start+'–'+j.end+' 楼 · '+j.status,()=>pick(j.id)))
+ await pick(arr[0].id)
+}
+function install(){
+ const c=ctx()
+ reg('memory_table','table');reg('memory_recall','yaml')
+ head.append(make('b','','拾忆　Memoir'),button('离线试用',()=>show('demo')),button('关闭',()=>win.close()))
+ for(const [id,name] of Object.entries({overview:'概览',library:'记忆库',record:'上次召回',logs:'日志',settings:'连接'})){
+  const b=button(name,()=>show(id));b.dataset.key=id;tabs.append(b)
+ }
+ win.append(head,tabs,main);win.onclose=()=>{clearTimeout(timer);pageId++;main.replaceChildren()}
+ document.body.append(win)
+ const host=document.querySelector('#extensions_settings2')||document.querySelector('#extensions_settings')
+ const open=button('拾忆 · 记忆管理',()=>show('overview'));open.className='menu_button menu_button_icon memoir-launch'
+ host?.prepend(open)
+ c.eventSource.on(c.eventTypes.CHAT_CHANGED,()=>{generation++;cache={};if(win.open)win.close()})
+ c.eventSource.on(c.eventTypes.GENERATION_ENDED,()=>{
+  const chat=ctx().chatId
+  setTimeout(()=>{if(ctx().chatId===chat)maintain().catch(notify)},400)
+ })
+}
+install()

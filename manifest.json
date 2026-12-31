@@ -1,0 +1,12 @@
+{
+  "display_name": "拾忆 · Memoir",
+  "loading_order": 12,
+  "requires": [],
+  "optional": [],
+  "js": "client.js",
+  "css": "memoir.css",
+  "generate_interceptor": "stMemoirContext",
+  "author": "Dont-hele",
+  "version": "0.1.0-alpha.1",
+  "homePage": "https://github.com/Dont-hele/ST-Memoir"
+}
