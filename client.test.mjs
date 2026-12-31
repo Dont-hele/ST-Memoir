@@ -8,6 +8,7 @@ class Element{
  children=[];dataset={};classList={toggle(){},add(){}}
  prepend(el){this.children.unshift(el)}
  setAttribute(k,v){this[k]=v}
+ attachShadow(){return new Element()}
  add(el){this.children.push(el)}
  append(...els){for(const el of els){el.parentElement=this;this.children.push(el)}}
  replaceChildren(...els){this.children=els}
@@ -152,4 +153,32 @@ test('query uses cleaned copy and keeps chat intact',async()=>{
  assert.equal(requests.at(-1).query,'甲 正文')
  assert.equal(requests.at(-1).rulesVersion,'ruleset')
  assert.equal(c.chat[26].mes,'第27层')
+})
+test('overview switches save per chat, allow cancellation and never use checkboxes',async()=>{
+ const {env,host,body,c}=fixture()
+ let saved=0
+ c.saveMetadataDebounced=()=>saved++
+ env.confirm=()=>false
+ await host.children[0].onclick()
+ function* walk(node){
+  yield node
+  for(const child of node.children||[])yield* walk(child)
+ }
+ const nodes=[...walk(body)]
+ assert.equal(nodes.some(el=>el.type==='checkbox'),false)
+ const controls=nodes.filter(el=>el.role==='switch')
+ assert.equal(controls.length,3)
+ const [recall,,auto]=controls
+ assert.equal(recall.type,'button')
+ assert.equal(recall['aria-checked'],'true')
+ recall.onclick()
+ assert.equal(recall['aria-checked'],'false')
+ assert.equal(c.chatMetadata.memoirOn,false)
+ auto.onclick()
+ assert.equal(auto['aria-checked'],'false')
+ assert.equal(saved,1)
+ env.confirm=()=>true
+ auto.onclick()
+ assert.equal(c.chatMetadata.memoirAuto,true)
+ assert.equal(saved,2)
 })

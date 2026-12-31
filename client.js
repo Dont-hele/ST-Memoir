@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.2',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.3',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const names={table:'增量填表',small:'事件与细节',large:'故事线',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
 const active=new Set(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -141,16 +141,49 @@ function button(label,fn,primary=false){
  }
  return el
 }
+// A real button supplies touch, Space and Enter. Its artwork lives in an isolated tree.
+function switchRow(parent,label,value){
+ const el=make('button','mm-switch')
+ el.type='button'
+ el.setAttribute('role','switch')
+ el.setAttribute('aria-label',label)
+ const track=make('span','mm-track')
+ track.setAttribute('aria-hidden','true')
+ const root=track.attachShadow({mode:'closed'})
+ const style=make('style','',`
+ :host{display:inline-flex;align-items:center;justify-content:center}
+ .rail{display:block;width:var(--rail-w,40px);height:var(--rail-h,23px);padding:3px;box-sizing:border-box;
+   background:var(--rail-off,#b9bfbd);border-radius:99px;transition:background .16s}
+ .rail::after{content:"";display:block;height:100%;aspect-ratio:1;background:white;border-radius:100%;
+   box-shadow:0 1px 3px #0003;transition:transform .16s}
+ :host([data-on="true"]) .rail{background:var(--rail-on,#337869)}
+ :host([data-on="true"]) .rail::after{transform:translateX(calc(var(--rail-w,40px) - var(--rail-h,23px)))}
+ @media(prefers-reduced-motion:reduce){.rail,.rail::after{transition:none}}
+ `)
+ root.append(style,make('span','rail'))
+ el.append(make('span','mm-label',label),track)
+ let on
+ function set(next){
+  on=!!next
+  el.setAttribute('aria-checked',String(on))
+  track.dataset.on=String(on)
+ }
+ set(value)
+ el.onclick=()=>{
+  const next=!on
+  if(el.onToggle?.(next)!==false)set(next)
+ }
+ parent.append(el)
+ return el
+}
 function input(parent,label,value='',type='text',choices=[]){
  const f=make('label'),el=make(type==='area'?'textarea':type==='select'?'select':'input')
  f.append(make('span','',label))
  if(type==='select')for(const [id,name] of choices)el.add(new Option(name,id))
- else if(type==='checkbox')el.checked=!!value
- else if(type!=='area')el.type=type
- if(type==='area')el.rows=6
- if(type!=='checkbox')el.value=value??''
+ else if(type==='area')el.rows=6
+ else el.type=type
+ el.value=value??''
  if(type==='password')el.autocomplete='new-password'
- if(type==='checkbox')f.className='check'
  f.append(el);parent.append(f);return el
 }
 function row(parent,...children){const d=make('div','row');d.append(...children);parent.append(d)}
@@ -165,11 +198,120 @@ function download(obj,name){
  const a=make('a');a.href=blob;a.download=name+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(blob),2000)
 }
 function parseJSON(text){try{return JSON.parse(text)}catch{throw Error('JSON 格式有误，请检查引号与逗号')}}
+// Static paths only. Dynamic chat and model text always go through textContent.
+const art={
+ book:'M12 6C9 3 5 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-3-1-7-1-10 2Zm0 0v15M17 4v8l1.5-1 1.5 1V4',
+ close:'M5 5l14 14M19 5 5 19',
+ flask:'M9 3h6M10 3v7l-6 9q-.5 2 2 2h12q2.5 0 2-2l-6-9V3M7 15q2-2 5 0t5 0',
+ table:'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM3 9h18M3 14.5h18M9 9v11',
+ small:'M16 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6v6h6M8 13h8M8 17h5',
+ large:'M7 7a2 2 0 1 0-4 0 2 2 0 0 0 4 0ZM21 17a2 2 0 1 0-4 0 2 2 0 0 0 4 0ZM7 7h9.5a2.5 2.5 0 0 1 0 5h-9a2.5 2.5 0 0 0 0 5H17',
+ embedding:'M12 2 2 8l10 6 10-6-10-6ZM2 12l10 6 10-6M2 16l10 6 10-6',
+ arrow:'m9 6 6 6-6 6'
+}
+function icon(key){
+ const el=make('i','mm-icon')
+ el.setAttribute('aria-hidden','true')
+ el.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="'+art[key]+'"/></svg>'
+ return el
+}
+function fold(parent,title,copy){
+ const d=make('details','mm-fold')
+ d.append(make('summary','',title))
+ if(copy)d.append(make('p','',copy))
+ parent.append(d)
+ return d
+}
+function overview(s,m,config,ver){
+ const {chat}=s
+ const cover=card(main,'当前聊天　·　'+s.len+' 楼')
+ cover.className='mm-cover'
+ const counts=make('div','counts')
+ s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','故事线'][i]);b.prepend(make('b','',v));counts.append(b)})
+ cover.append(counts)
+ const grid=make('div','mm-grid')
+ main.append(grid)
+ const f=card(grid,'记忆设置')
+ const hint=make('span','mm-hint','自动保存')
+ hint.setAttribute('role','status')
+ f.children[0].append(hint)
+ function toggle(key,title,description,warning){
+  const el=switchRow(f,title,m[key])
+  el.classList.add('mm-setting')
+  el.children[0].append(make('small','',description))
+  el.onToggle=next=>{
+   if(!same(chat)||next&&warning&&!confirm(warning))return false
+   const old=m[key]
+   try{
+    m[key]=next
+    ctx().saveMetadataDebounced()
+    hint.textContent='已保存'
+   }catch(e){m[key]=old;notify(e);return false}
+  }
+ }
+ toggle('memoirOn','启用召回','生成前检索相关往事，最多 25 个事件')
+ toggle('memoirHide','隐藏已总结原文','保留最近 5 楼和全部未总结内容','请先确认已开启召回，并在世界书或预设中加入记忆宏。只从生成请求中隐藏已总结的旧楼层。')
+ toggle('memoirAuto','自动维护','生成结束后补齐历史，可能产生费用','将从已保存的进度开始补齐历史，给配置的模型发送聊天素材，可能产生费用。继续？')
+ const opts=fold(f,'注入宏与召回关键词','将以下两个宏各放进世界书或预设一次。')
+ opts.append(make('pre','','{{memory_table}}\n{{memory_recall}}'))
+ const re=input(opts,'补充关键词正则 · 读取捕获组，留空关闭',m.memoirPattern)
+ opts.append(button('保存关键词规则',()=>{
+  if(!same(chat))throw Error('聊天已切换')
+  if(re.value)new RegExp(re.value,'mu')
+  m.memoirPattern=re.value
+  ctx().saveMetadataDebounced()
+  globalThis.toastr?.success('已保存关键词规则','拾忆')
+ }))
+ const task=card(grid,'记忆任务')
+ const titles={table:'记忆表格',small:'小总结',large:'大总结',embedding:'向量索引'}
+ const due=[]
+ for(const k of Object.keys(titles)){
+  const assigned=!!config.assign[k],vec=k==='embedding',hi=k==='large'?s.until.small:s.len
+  const last=vec?0:Math.min(hi,s.until[k]+config.period[k])
+  const ready=vec||last>s.until[k]
+  const desc=make('div','mm-description')
+  let info=vec?(assigned?s.index:'未绑定向量模型'):'每 '+config.period[k]+' 楼 · '+(s.until[k]?'已到 '+s.until[k]+' 楼':'尚未开始')
+  if(assigned&&!vec){
+   const target=k==='large'&&config.assign.small?s.until.small+Math.floor((s.len-s.until.small)/config.period.small)*config.period.small:hi
+   const n=Math.max(0,Math.floor((target-s.until[k])/config.period[k]))
+   if(n)due.push([titles[k],n])
+   if(ready)info='下批第 '+(s.until[k]+1)+' 至 '+last+' 楼'
+   else if(k==='large'&&s.until.small<s.len)info='等待小总结'
+  }
+  desc.append(make('b','',titles[k]),make('small','',info))
+  const btn=button(!assigned?'配置':vec?'补建':ready?'执行':'已完成',async()=>{
+   if(!assigned)return show('settings')
+   if(vec){await rpc('build',{chat});return show()}
+   await start(s,k,last);await show('logs')
+  })
+  btn.disabled=assigned&&!ready
+  btn.setAttribute('aria-label',titles[k]+' · '+btn.textContent)
+  btn.className=assigned&&ready?'mm-run':'mm-link'
+  if(!assigned)btn.append(icon('arrow'))
+  const line=make('div','mm-job')
+  line.append(icon(k),desc,btn);task.append(line)
+ }
+ if(due.length){
+  const batch=button('补齐历史 · '+due.reduce((n,v)=>n+v[1],0)+' 批',async()=>{
+   if(!confirm('预计调用 '+due.map(([k,n])=>k+' '+n+' 批').join('、')+'，不计重试与向量化。将发送相关素材，可能产生费用。继续？'))return
+   void maintain(true).catch(notify);await show('logs')
+  },true)
+  task.append(batch)
+ }
+ if(s.fork!=null)task.append(make('p','','分支已复制前 '+s.fork+' 楼有效批次'))
+ main.append(make('div','mm-version','前端 '+VERSION+'　·　后端 '+ver))
+}
+
 async function show(which=view){
  clearTimeout(timer)
  const epoch=++pageId
  view=which
+ main.dataset.view=which
  if(!win.open)win.showModal()
+ if(typeof getComputedStyle==="function"){
+  const rgb=getComputedStyle(win).color.match(/[0-9.]+/g)?.slice(0,3).map(Number)
+  win.dataset.tone=rgb&&rgb[0]*.299+rgb[1]*.587+rgb[2]*.114>145?"dark":"light"
+ }
  for(const b of tabs.children)b.classList.toggle('current',b.dataset.key===which)
  main.replaceChildren(make('p','','正在读取…'));main.scrollTop=0
  try{
@@ -195,41 +337,8 @@ async function show(which=view){
   }
   const s=await sync(),chat=s.chat,m=ctx().chatMetadata
   if(epoch!==pageId)return
-  if(which==='overview'){
-   const c=card(main,'当前聊天　·　'+s.len+' 楼','前端 '+VERSION+'　后端 '+ver+'\n'+s.index)
-   const counts=make('div','counts')
-   s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','故事线'][i]);b.prepend(make('b','',v));counts.append(b)})
-   c.append(counts)
-   const f=card(main,'记忆开关','把 {{memory_table}} 与 {{memory_recall}} 放进世界书或预设，避免重复。前者插入表格，后者插入最多 25 个事件。')
-   const on=input(f,'启用召回',m.memoirOn,'checkbox')
-   const hide=input(f,'隐藏已总结原文，保留 5 楼',m.memoirHide,'checkbox')
-   const auto=input(f,'自动维护（会从首楼补齐历史）',m.memoirAuto,'checkbox')
-   const re=input(f,'召回关键词补充 · 从清洗后的查询读取捕获组，留空关闭',m.memoirPattern)
-   f.append(button('保存本聊天设置',()=>{
-    if(!same(chat))throw Error('聊天已切换')
-    if(auto.checked&&!m.memoirAuto&&!confirm('将按任务周期把当前聊天素材发送给已配置的模型并补齐历史，可能产生费用。继续？'))return
-    if(hide.checked&&!m.memoirHide&&!confirm('请先确认世界书或预设已加入记忆宏。开启后仅从生成请求中隐藏已总结的旧楼层。'))return
-    if(re.value)new RegExp(re.value,'mu')
-    Object.assign(m,{memoirOn:on.checked,memoirAuto:auto.checked,memoirPattern:re.value,memoirHide:hide.checked})
-    ctx().saveMetadataDebounced()
-    globalThis.toastr?.success('当前聊天设置已保存','拾忆')
-   },true))
-   const due=['table','small','large'].filter(k=>config.assign[k]).map(k=>names[k]+' '+Math.max(0,Math.floor(((k==='large'&&!config.assign.small?s.until.small:s.len)-s.until[k])/config.period[k]))+' 批')
-   const task=card(main,'任务进度','点击单项只执行下一批，未满周期也可手动执行。模型会收到对应文本。'+(due.length?'\n补齐历史预计调用（未计重试与向量）\n'+due.join(' · '):'请在「连接」里绑定任务。'))
-   for(const k of ['table','small','large']){
-    const last=Math.min(k==='large'?s.until.small:s.len,s.until[k]+config.period[k])
-    const b=button(names[k]+' · 已到 '+s.until[k]+' 楼'+(last>s.until[k]?' → '+last:''),async()=>{
-     if(!config.assign[k])throw Error('请先到「连接」绑定模型')
-     await start(s,k,last);await show('logs')
-    })
-    b.disabled=last<=s.until[k];task.append(b)
-   }
-   row(task,button('补齐所有完整周期',async()=>{
-    if(!confirm('批量总结历史会调用 API。确定继续？'))return
-    void maintain(true).catch(notify);await show('logs')
-   }),button('重建缺失向量',async()=>{await rpc('build',{chat});await show()}))
-   if(s.fork!==null)task.append(make('p','','已复制分支前 '+s.fork+' 楼有效批次'))
-  }else if(which==='logs')await logs(chat,epoch)
+  if(which==='overview')overview(s,m,config,ver)
+  else if(which==='logs')await logs(chat,epoch)
   else if(which==='library')await library(chat,s,epoch)
   else if(which==='record')await record(chat,config,epoch)
  }catch(e){if(epoch===pageId)main.replaceChildren(make('p','warn',e.message),button('重试',()=>show()))}
@@ -291,12 +400,13 @@ function settings(c,admin){
  for(const [k,n] of Object.entries(names)){
   selects[k]=input(bindings,n,c.assign[k],'select')
   if(k!=='embedding'){
-   periods[k]=input(bindings,'周期（楼）',c.period[k],'number')
-   extra[k]=input(bindings,'补充提示词',c.extra?.[k])
+   const group=fold(bindings,'每 '+c.period[k]+' 楼 · 调整周期与提示词')
+   periods[k]=input(group,'周期（楼）',c.period[k],'number')
+   extra[k]=input(group,'补充提示词',c.extra?.[k])
   }
  }
  choices()
- const more=card(main,'高级设置','可选参数。每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
+ const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
  const overrides=input(more,'任务覆盖 · table / small / large',fmt(c.overrides||{}),'area')
@@ -415,10 +525,20 @@ async function logs(chat,epoch){
 function install(){
  const c=ctx()
  reg('memory_table','table');reg('memory_recall','yaml')
- head.append(make('b','','拾忆　Memoir'),button('离线试用',()=>show('demo')),button('关闭',()=>win.close()))
+ const brand=make('b','mm-brand','拾忆')
+ brand.prepend(icon('book'))
+ brand.append(make('em','','Memoir'))
+ const demo=button('离线试用',()=>show('demo'))
+ demo.prepend(icon('flask'))
+ const close=button('关闭',()=>win.close())
+ close.className='mm-close'
+ close.setAttribute('aria-label','关闭')
+ close.append(icon('close'))
+ head.append(brand,demo,close)
  for(const [id,name] of Object.entries({overview:'概览',library:'记忆库',record:'上次召回',logs:'日志',rules:'正则',settings:'连接'})){
   const b=button(name,()=>show(id));b.dataset.key=id;tabs.append(b)
  }
+ win.id='st-memoir-panel'
  win.setAttribute('aria-label','拾忆 · 记忆管理')
  win.append(head,tabs,main);win.onclose=()=>{clearTimeout(timer);pageId++;main.replaceChildren()}
  document.body.append(win)
@@ -456,15 +576,89 @@ async function rulesPanel(epoch){
  if(epoch!==pageId)return
  const stages=[['table','填表'],['small','小总结'],['large','大总结'],['query','召回查询'],['output','模型返回']]
  const sources=[['ai','AI 消息'],['user','用户消息']]
- const intro=card(main,'独立正则','① 提取保留 → ② 排除 → ③ 替换。每一步先全局、再角色卡或群聊。只处理副本，保存后从下一次任务生效。')
- const scopeTitle=scope?(scope.startsWith('g:')?'群聊 · ':'角色卡 · ')+scope.slice(2,-1):''
- const group=input(intro,'正在编辑',scope?'local':'global','select',[['global','全局'],...(scope?[['local',scopeTitle]]:[])])
+ draft.presets??=[]
+ draft.bindings??={}
+ draft.localBindings??={}
+ const assignment=card(main,'任务分配')
+ const scopeTitle=scope?(scope.startsWith('g:')?'本群聊':'本角色卡'):''
+ const target=input(assignment,'应用范围',scope?'local':'global','select',[['global','全局默认'],...(scope?[['local',scopeTitle]]:[])])
+ const bindList=make('div','mm-bindings')
+ assignment.append(bindList)
+ const legacy=()=>[['global','原有规则 · 全局'],...(scope?[['local','原有规则 · '+scopeTitle]]:[])]
+ const intro=card(main,'正则预设','先提取保留，再排除，最后替换。')
+ const group=input(intro,'正在编辑',scope?'local':'global','select',legacy())
+ const activePreset=()=>draft.presets.find(p=>p.id===group.value)
+ const nameArea=make('div','mm-name')
+ fold(assignment,'如何分配预设','选择命名预设时，该任务只跑所选规则。选择原有规则时，按每条规则开启的环节执行全局和角色卡规则。所有命名预设在当前酒馆用户内共享，角色卡可单独分配。')
+ function refresh(id=group.value){
+  group.replaceChildren()
+  for(const [key,label] of [...legacy(),...draft.presets.map(p=>[p.id,p.name])])group.add(new Option(label,key))
+  group.value=id
+  nameArea.replaceChildren()
+  const p=activePreset()
+  if(p){
+   const edit=input(nameArea,'预设名称',p.name)
+   edit.maxLength=50
+   edit.oninput=()=>{
+    p.name=edit.value
+    for(const el of [group,...bindList.querySelectorAll('select')]){
+     for(const opt of el.options)if(opt.value===p.id)opt.textContent=p.name
+    }
+    changed()
+   }
+   nameArea.append(button('删除预设',()=>{
+    if([draft.bindings,draft.localBindings].some(x=>Object.values(x).includes(p.id)))throw Error('请先在任务分配中解除该预设')
+    if(!confirm('删除预设「'+p.name+'」？保存后生效。'))return
+    draft.presets.splice(draft.presets.indexOf(p),1)
+    refresh(scope?'local':'global');changed()
+   }))
+  }
+  bindings()
+  render()
+ }
+ function bindings(){
+  bindList.replaceChildren()
+  const local=target.value==='local'
+  const selected=local?draft.localBindings:draft.bindings
+  const named=draft.presets.map(p=>[p.id,p.name])
+  const options=[['legacy','原有规则'],['off','不清洗'],...named]
+  for(const [key,title] of stages){
+   const inherit=options.find(x=>x[0]===draft.bindings[key])?.[1]||'原有规则'
+   const choices=local?[['','跟随全局 · '+inherit],...options]:options
+   const select=input(bindList,title,selected[key]||(local?'':'legacy'),'select',choices)
+   select.onchange=()=>{
+    if(select.value)selected[key]=select.value
+    else delete selected[key]
+    stage.value=key;preview.value='actual'
+    changed()
+   }
+  }
+ }
+ function createPreset(copy){
+  const rules=copy?JSON.parse(JSON.stringify(current())):[]
+  for(const r of rules){
+   r.stages=stages.map(x=>x[0])
+   if(!r.sources.length)r.sources=['ai']
+  }
+  const id='p'+Date.now().toString(36)+Math.random().toString(36).slice(2,8)
+  let n=1
+  while(draft.presets.some(p=>p.name==='预设 '+n))n++
+  draft.presets.push({id,name:'预设 '+n,rules})
+  preview.value='edited';refresh(id);changed()
+  nameArea.querySelector('input')?.select()
+ }
+ target.onchange=bindings
+ intro.append(nameArea)
+ row(intro,button('＋ 新建预设',()=>createPreset(false)),button('复制为预设',()=>createPreset(true)))
  const status=make('p')
  const list=make('div','rule-list')
- const editor=card(main,'规则顺序','多条保留规则分别匹配原文，按原文顺序合并重叠区间。未设保留规则就从整段开始。拖动序号或点上下移，只改变同阶段顺序。')
+ const editor=card(main,'清洗规则')
+ fold(editor,'顺序与适用范围','只处理副本，保存后从下一次任务生效。多条保留规则分别匹配原文，合并重叠区间。未设保留规则就从整段开始。拖动序号或点上下移可调整同阶段顺序。')
  const picker=make('input')
  picker.type='file';picker.accept='.json,application/json';picker.hidden=true
- const lab=card(main,'清洗测试','试跑两组草稿，不调用外部模型。填表、小总结和召回逐楼处理。大总结处理已有摘要正文，模型返回在收齐后处理，这两项不区分发言者。')
+ const lab=card(main,'清洗测试','使用草稿试跑，不调用外部模型。')
+ const preview=input(lab,'测试方式','actual','select',[['edited','当前预设或原有规则'],['actual','按任务分配']])
+ preview.onchange=()=>test()
  const stage=input(lab,'测试环节','small','select',stages)
  const speaker=input(lab,'消息来源','ai','select',sources)
  const sample=input(lab,'清洗前 · 可粘贴一楼原文','题外话\n<正文>站台的灯亮了。<status>天气晴</status>列车进站了。</正文>','area')
@@ -475,22 +669,25 @@ async function rulesPanel(epoch){
   clearTimeout(delay)
   speaker.disabled=['large','output'].includes(stage.value)
   try{
-   const out=await rpc('testRules',{global:draft.global,local:draft.local,stage:stage.value,speaker:speaker.value,text:sample.value})
+   const picked=draft.localBindings[stage.value]||draft.bindings[stage.value]||'legacy'
+   const use=preview.value==='edited'?(activePreset()?group.value:'legacy'):picked
+   const out=await rpc('testRules',{...draft,localBindings:{...draft.localBindings,[stage.value]:use},stage:stage.value,speaker:speaker.value,text:sample.value})
    if(id!==seq||epoch!==pageId)return
    result.textContent=out.text||'（空）'
-   report.textContent='清洗后 · '+sample.value.length+' → '+out.text.length+' 字符'
+   report.textContent=(draft.presets.find(p=>p.id===use)?.name||(use==='off'?'不清洗':'原有规则'))+' · '+sample.value.length+' → '+out.text.length+' 字符'
    if(!out.text.trim())report.textContent+=stage.value==='query'?' · 此楼不参与召回查询':' · 此结果会暂停提交'
    trace.textContent=out.steps.map(s=>s.mode==='extract'?'保留 · '+s.name+' 命中 '+s.count+' 处':({merge:'',remove:'排除 · ',replace:'替换 · '}[s.mode]||'')+s.name+' '+s.before+' → '+s.after).join('\n')||'无适用规则'
   }catch(e){if(id===seq){result.textContent='';trace.textContent='';report.textContent=e.message}}
  }
  function schedule(){seq++;clearTimeout(delay);delay=setTimeout(()=>{if(epoch===pageId)void test()},350)}
  function changed(){status.textContent='有未保存的改动';schedule()}
- const current=()=>draft[group.value]
+ const current=()=>activePreset()?.rules||draft[group.value]
  const modes=[['extract','① 提取保留'],['remove','② 排除'],['replace','③ 替换']]
  const stageName=k=>modes.find(x=>x[0]===k)[1]
  const fresh=()=>({name:'新规则',pattern:'',flags:'g',replacement:'',mode:'remove',enabled:true,sources:['ai'],stages:['table','small','query']})
  function add(template={}){
   const rule={...fresh(),...template}
+  if(activePreset())rule.stages=stages.map(x=>x[0])
   current().push(rule);render(rule);changed()
  }
  function move(from,to){
@@ -510,8 +707,8 @@ async function rulesPanel(epoch){
    d.open=r===focus
    const title=make('summary','',stageName(r.mode)+' · '+r.name)
    d.append(title)
-   const enabled=input(line,'启用',r.enabled,'checkbox')
-   enabled.onchange=()=>{r.enabled=enabled.checked;changed()}
+   const enabled=switchRow(line,'启用',r.enabled)
+   enabled.onToggle=next=>{r.enabled=next;changed()}
    const up=button('上移',()=>move(i,i-1)),down=button('下移',()=>move(i,i+1))
    up.disabled=current()[i-1]?.mode!==r.mode;down.disabled=current()[i+1]?.mode!==r.mode
    line.prepend(handle)
@@ -551,28 +748,30 @@ async function rulesPanel(epoch){
    pattern.rows=3;pattern.spellcheck=false
    bind('flags','标记 · g 全局，i 忽略大小写，m 多行，s 跨行，u Unicode')
    const options=make('div')
-   const whole=input(options,'保留完整匹配（含外层标签）',r.whole,'checkbox')
-   const fallback=input(options,'全部未命中时允许沿用原文',r.fallback,'checkbox')
+   const whole=switchRow(options,'保留完整匹配（含外层标签）',r.whole)
+   const fallback=switchRow(options,'全部未命中时允许沿用原文',r.fallback)
    options.append(make('p','','默认取第一捕获组，没有捕获组则保留完整匹配。仅当所有适用的保留规则均允许时才沿用原文，否则暂停总结或跳过该楼召回。'))
-   whole.onchange=()=>{r.whole=whole.checked;changed()}
-   fallback.onchange=()=>{r.fallback=fallback.checked;changed()}
+   whole.onToggle=next=>{r.whole=next;changed()}
+   fallback.onToggle=next=>{r.fallback=next;changed()}
    options.hidden=r.mode!=='extract';d.append(options)
    const replacement=bind('replacement','替换文本 · 支持 $1、$2 等捕获组','area')
    replacement.rows=3
    mode.onchange=()=>{r.mode=mode.value;render(r);changed()}
    replacement.parentElement.hidden=r.mode!=='replace'
    for(const [key,choices] of [['stages',stages],['sources',sources]]){
+    if(key==='stages'&&activePreset())continue
+    d.append(make('p','',key==='stages'?'应用环节':'消息来源 · 仅填表、小总结、召回'))
     const checks=make('div','rule-checks')
     for(const [k,label] of choices){
-     const check=input(checks,label,r[key].includes(k),'checkbox')
-     check.onchange=()=>{r[key]=check.checked?[...r[key],k]:r[key].filter(v=>v!==k);changed()}
+     const check=switchRow(checks,label,r[key].includes(k))
+     check.onToggle=next=>{r[key]=next?[...r[key],k]:r[key].filter(v=>v!==k);changed()}
     }
     d.append(checks)
    }
    item.append(line,d);list.append(item)
   })
  }
- group.onchange=()=>render()
+ group.onchange=()=>{preview.value='edited';refresh();schedule()}
  picker.onchange=async()=>{
   try{
    const f=picker.files[0]
@@ -583,12 +782,15 @@ async function rulesPanel(epoch){
    const key=group.value,merged=[...current(),...imported.rules]
    await rpc('testRules',{global:merged,local:[],stage:'small',speaker:'ai',text:''})
    if(epoch!==pageId||key!==group.value)return
-   draft[key]=merged;render();changed()
+   if(activePreset())activePreset().rules=merged;else draft[key]=merged
+   render();changed()
    status.textContent='已追加 '+imported.rules.length+' 条到草稿，检查后请保存'
   }catch(e){status.textContent=e.message}
   finally{picker.value=''}
  }
- row(editor,button('＋ 添加规则',()=>add()),button('＋ 排除状态栏示例',()=>add({name:'排除状态栏',mode:'remove',pattern:'<status>[\\s\\S]*?</status>'})),button('＋ 保留正文示例',()=>add({name:'保留正文',mode:'extract',pattern:'<正文>([\\s\\S]*?)</正文>'})))
+ editor.append(button('＋ 添加规则',()=>add(),true))
+ const examples=fold(editor,'使用示例规则')
+ row(examples,button('＋ 排除状态栏示例',()=>add({name:'排除状态栏',mode:'remove',pattern:'<status>[\\s\\S]*?</status>'})),button('＋ 保留正文示例',()=>add({name:'保留正文',mode:'extract',pattern:'<正文>([\\s\\S]*?)</正文>'})))
  editor.append(list,picker)
  row(editor,button('导入到本组',()=>picker.click()),button('导出本组',()=>download({format:'memoir-rules-1',rules:current()},'Memoir-Rules')))
  sample.oninput=schedule;stage.onchange=speaker.onchange=test
@@ -600,11 +802,11 @@ async function rulesPanel(epoch){
  lab.append(report,result,trace)
  const footer=make('div','rules-footer')
  const save=button('保存全部规则',async()=>{
-  const snapshot=fmt([draft.global,draft.local])
-  const response=await rpc('saveRules',{scope,...draft})
+  const snapshot=fmt([draft.global,draft.local,draft.presets,draft.bindings,draft.localBindings])
+  const response=await rpc('saveRules',{scope,...draft}).catch(e=>{status.textContent=e.message;throw e})
   draft.rulesVersion=response.rulesVersion
-  status.textContent=snapshot===fmt([draft.global,draft.local])?'规则已保存':'有未保存的改动'
+  status.textContent=snapshot===fmt([draft.global,draft.local,draft.presets,draft.bindings,draft.localBindings])?'规则已保存':'有未保存的改动'
  },true)
  footer.append(status,save);main.append(footer)
- render();await test()
+ refresh();await test()
 }
