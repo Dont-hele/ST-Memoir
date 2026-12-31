@@ -188,3 +188,21 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-panel .memoir-main [hidden]{display:none!important}
 #st-memoir-panel .memoir-main[data-view=settings] .rules-footer{position:static;margin-top:12px}
 #st-memoir-panel .rules-footer{flex-wrap:wrap}
+
+/* Prompt message editor */
+#st-memoir-panel .mm-message{margin:8px 0;padding:0 12px;border-radius:12px;background:var(--wash);min-width:0}
+#st-memoir-panel .mm-message[open]{padding-bottom:14px}
+#st-memoir-panel .mm-message>summary{border:0;gap:10px;line-height:1.5}
+#st-memoir-panel .mm-message>summary>span:first-child{flex:none;font-size:.85em;font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums}
+#st-memoir-panel .mm-message[data-role=system]>summary>span:first-child{color:var(--ink)}
+#st-memoir-panel .mm-message[data-role=assistant]>summary>span:first-child{color:color-mix(in srgb,var(--ink) 55%,#9982cb)}
+#st-memoir-panel .mm-message[data-off=true]>summary{opacity:.62}
+#st-memoir-panel .mm-msg-info{flex:1;min-width:0}
+#st-memoir-panel .mm-msg-info>*{display:block;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+#st-memoir-panel .mm-msg-info small{color:var(--dim);margin-top:2px}
+#st-memoir-panel .mm-message textarea{min-height:6em;max-height:58dvh}
+#st-memoir-panel .mm-message textarea:read-only{border:0;padding:0}
+#st-memoir-panel .mm-macros{display:flex;flex-wrap:wrap;gap:6px}
+#st-memoir-panel .mm-macros button{color:var(--accent);min-height:34px;font-size:.88em;padding:6px 10px}
+#st-memoir-panel .mm-msg-tools{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:12px;border-top:1px solid var(--hair);padding-top:12px}
+#st-memoir-panel .mm-msg-tools button{padding:6px 0}

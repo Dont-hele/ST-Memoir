@@ -461,3 +461,32 @@ test('favorite writes merge with saved settings and reject a changed endpoint',a
  await assert.rejects(env.saveFavorite(draft,'second',true),/站点已变更/)
  assert.equal(writes.length,2)
 })
+
+test('editable prompt sequences expose source materials once and keep tasks separate',()=>{
+ const {env}=fixture()
+ const contents=task=>Array.from(env.planSequence(task,'指令'),m=>m.content).join('\n')
+ for(const task of ['small','table']){
+  assert.equal(contents(task).split('{{messages}}').length,2)
+  assert.ok(contents(task).includes('{{extra}}'))
+ }
+ assert.match(contents('small'),/{{prior}}/)
+ assert.doesNotMatch(contents('small'),/{{table}}/)
+ assert.match(contents('table'),/{{table}}[\s\S]*{{locked}}/)
+ assert.equal(contents('test'),'指令')
+})
+
+test('connection test and SillyTavern preserve message order and roles, omitting metadata and disabled messages',async()=>{
+ const {env,c}=fixture()
+ const messages=[
+  {role:'system',title:'规则',content:'规则'},
+  {role:'assistant',content:'略过',enabled:false},
+  {role:'user',content:'  '},
+  {role:'user',content:'提问'},
+  {role:'assistant',content:'示例'}
+ ]
+ const selected=env.connectionMessages({builtins:[],custom:[{task:'test',id:'p',messages}],active:{test:'p'}})
+ let sent
+ c.ConnectionManagerRequestService={sendRequest:async(_,input)=>{sent=input;return {content:'test'}}}
+ await env.viaST('c:A/',{profile:'p',prompt:'flat',messages:selected,stream:false,id:'job'})
+ assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{role:'system',content:'规则'},{role:'user',content:'提问'},{role:'assistant',content:'示例'}])
+})

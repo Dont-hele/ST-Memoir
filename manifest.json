@@ -7,6 +7,6 @@
   "css": "memoir.css",
   "generate_interceptor": "stMemoirContext",
   "author": "Dont-hele",
-  "version": "0.1.0-alpha.10.1",
+  "version": "0.1.0-alpha.11",
   "homePage": "https://github.com/Dont-hele/ST-Memoir"
 }

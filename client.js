@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.10.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.11',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -75,7 +75,7 @@ async function sync(resumeIndex=false){
 async function viaST(chat,job){
  let text='',last=0
  try{
-  const response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,[{role:'user',content:job.prompt}],job.max||4096,{extractData:true,includePreset:false,stream:job.stream!==false},job.sampling||{})
+  const response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,job.messages??[{role:'user',content:job.prompt}],job.max||4096,{extractData:true,includePreset:false,stream:job.stream!==false},job.sampling||{})
   if(typeof response==='function'){
    for await(const chunk of response()){
     text=chunk.text
@@ -801,6 +801,121 @@ async function show(which=view,selectedJob){
  }catch(e){if(epoch===pageId)main.replaceChildren(make('p','warn',e.message),button('重试',()=>show()))}
 }
 
+const messageRoles=[['system','系统'],['user','用户'],['assistant','助手']]
+const promptMessage=(title,content,role='user')=>({title,role,content,enabled:true})
+function planSequence(task,text){
+ if(task==='test')return [promptMessage('连接测试',text)]
+ const small=task==='small'
+ return [
+  promptMessage('任务说明',text||'只处理第 {{start}} 至 {{end}} 楼。'),
+  promptMessage('补充提示词','{{extra}}'),
+  small?promptMessage('历史记忆','历史记忆\n{{prior}}'):promptMessage('表格与锁定路径','当前表格\n{{table}}\n锁定路径\n{{locked}}'),
+  promptMessage('待处理原文','待处理原文\n{{messages}}'),
+ ]
+}
+function connectionMessages(plans){
+ const plan=[...plans.builtins,...plans.custom].find(x=>x.task==='test'&&x.id===plans.active.test)
+ if(!plan.messages)return [{role:'user',content:plan.text}]
+ return plan.messages.filter(m=>m.enabled!==false&&m.content.trim()).map(({role,content})=>({role,content}))
+}
+function sequenceEditor(panel,p,readonly,dirty){
+ const items=p.messages,small=p.task==='small',test=p.task==='test'
+ const macros=test?[]:[['原文','{{messages}}'],...(small?[['前文','{{prior}}']]:[['表格','{{table}}'],['锁定路径','{{locked}}']]),['起始楼','{{start}}'],['结束楼','{{end}}'],['补充','{{extra}}']]
+ const help=fold(panel,'消息顺序与可用变量','按列表顺序发送。标题仅用于管理，停用或展开后为空的消息会跳过。Gemini 和 Anthropic 原生接口会把系统消息单独放到指令区。')
+ if(!test){
+  help.append(make('p','',macros.map(([name,value])=>value+'　'+name).join('\n')+'\n{{context}} 也代表清洗后的原文。不会在末尾再次追加素材。'))
+  help.append(make('p','',small?'每个 Thing 包含 Tag 和 Content，可附 Detail、Related。批次楼层自动绑定，无需填写。':'使用 Operations 与操作行。原文中含最多 5 楼衔接内容。'))
+ }
+ const count=make('p','mm-plan-state'),note=make('p','warn')
+ panel.append(count,note)
+ if(small){
+  const prior=input(panel,'前文事件数（0–25）',p.priorCount??25,'number')
+  prior.min=0;prior.max=25;prior.disabled=readonly
+  prior.oninput=()=>{p.priorCount=prior.value===''?-1:prior.valueAsNumber;dirty()}
+ }
+ const list=make('div','mm-sequence')
+ panel.append(list)
+ const open=new Set()
+ function report(){
+  const active=items.filter(m=>m.enabled!==false&&m.content.trim())
+  const refs=active.reduce((n,m)=>n+(m.content.match(/\{\{(?:context|messages)\}\}/g)||[]).length,0)
+  count.textContent='消息顺序　'+active.length+' / '+items.length+' 条已启用'
+  note.textContent=test?'':!refs?'尚未插入原文。请在启用的消息中点「原文」，否则任务无法运行。':refs>1?'原文将发送 '+refs+' 次，请确认是否需要重复插入。':''
+  note.hidden=!note.textContent
+ }
+ function draw(focus){
+  list.replaceChildren()
+  report()
+  for(const [i,m] of items.entries()){
+   const d=make('details','mm-message'),summary=make('summary')
+   const badge=make('span'),caption=make('b'),preview=make('small')
+   const info=make('span','mm-msg-info')
+   info.append(caption,preview);summary.append(badge,info)
+   d.append(summary);d.open=open.has(m);list.append(d)
+   d.ontoggle=()=>{if(d.isConnected)d.open?open.add(m):open.delete(m)}
+   function refresh(){
+    const label=messageRoles.find(([role])=>role===m.role)[1]
+    badge.textContent=(i+1)+' · '+label
+    caption.textContent=m.title.trim()||'未命名消息'
+    preview.textContent=(m.enabled===false?'已停用 · ':'')+(m.content.trim().replace(/\s+/g,' ').slice(0,90)||'空消息')
+    d.dataset.role=m.role;d.dataset.off=String(m.enabled===false)
+    report()
+   }
+   refresh()
+   if(!readonly){
+    const grid=make('div','mm-param-grid')
+    d.append(grid)
+    const name=input(grid,'消息名称',m.title),role=input(grid,'角色',m.role,'select',messageRoles)
+    name.maxLength=100
+    name.oninput=()=>{m.title=name.value;refresh();dirty()}
+    role.onchange=()=>{m.role=role.value;refresh();dirty()}
+    switchRow(d,'启用消息',m.enabled!==false).onToggle=value=>{m.enabled=value;refresh();dirty()}
+   }
+   const body=input(d,readonly?'内置提示词 · 只读':'消息正文',m.content,'area')
+   body.readOnly=readonly;body.spellcheck=false
+   body.rows=m.content.length>300?12:4
+   if(readonly)continue
+   body.oninput=()=>{m.content=body.value;refresh();dirty()}
+   if(macros.length){
+    const tools=make('div','mm-macros')
+    for(const [label,value] of macros){
+     const insert=button(label,()=>{
+      body.setRangeText(value,body.selectionStart,body.selectionEnd,'end')
+      body.oninput();body.focus()
+     })
+     insert.title='插入 '+value
+     tools.append(insert)
+    }
+    d.append(tools)
+   }
+   const move=offset=>{
+    items.splice(i,1);items.splice(i+offset,0,m)
+    open.add(m);dirty();draw(m)
+   }
+   const up=button('上移',()=>move(-1)),down=button('下移',()=>move(1))
+   up.disabled=i===0;down.disabled=i===items.length-1
+   const actions=make('div','mm-msg-tools')
+   actions.append(up,down,button('复制',()=>insertAt(i+1,{...m,title:((m.title||'消息').slice(0,95)+' 副本')})),button('删除',()=>{
+    if(m.content.trim()&&!confirm('删除第 '+(i+1)+' 条消息？保存全部方案后生效。'))return
+    items.splice(i,1);open.delete(m);dirty();draw()
+   }))
+   d.append(actions)
+  }
+  if(focus)list.children[items.indexOf(focus)]?.scrollIntoView({block:'nearest'})
+ }
+ function insertAt(i,m){
+  items.splice(i,0,m);open.add(m);dirty();draw(m)
+ }
+ if(!readonly){
+  const add=button('＋ 添加消息',()=>insertAt(items.length,promptMessage('','')),true)
+  const tools=[add]
+  if(!test)tools.push(button('＋ 原文',()=>insertAt(items.length,promptMessage('待处理原文','{{messages}}'))))
+  if(small)tools.push(button('＋ 前文',()=>insertAt(items.length,promptMessage('历史记忆','{{prior}}'))))
+  row(panel,...tools)
+ }
+ draw()
+}
+
 let pendingPlan
 const ruleDrafts=new Map()
 async function promptPanel(c,epoch){
@@ -808,6 +923,7 @@ async function promptPanel(c,epoch){
  if(epoch!==pageId)return
  const titles={small:'小总结',table:'增量填表',test:'连接测试'}
  const panel=card(main,'提示词方案','每个任务独立选用方案，保存后对当前酒馆用户的所有聊天生效。')
+ if(!data.multiMessage)panel.append(make('p','warn','更新拾忆后端到 Alpha 11 并重启酒馆后可使用多消息编辑器。'))
  const task=input(panel,'任务',pendingPlan?.task||'small','select',Object.entries(titles))
  const picker=input(panel,'查看方案','','select')
  const state=make('p','mm-plan-state'),editor=make('div','mm-plan-editor')
@@ -823,6 +939,11 @@ async function promptPanel(c,epoch){
   let n=1
   while([...data.builtins,...data.custom].some(p=>p.name===prefix+' '+n))n++
   const p={id:'p'+Date.now().toString(36)+Math.random().toString(36).slice(2,9),task:key(),name:prefix+' '+n,text:copy?origin.text:''}
+  if(data.multiMessage){
+   p.messages=copy&&origin.messages?origin.messages.map(m=>({...m})):planSequence(p.task,p.text)
+   p.priorCount=copy?origin.priorCount??25:25
+   delete p.text
+  }
   data.custom.push(p)
   render(p.id);dirty()
  }
@@ -842,9 +963,18 @@ async function promptPanel(c,epoch){
    name.maxLength=60
    name.oninput=()=>{p.name=name.value;picker.options[picker.selectedIndex].textContent=display(p);describe();dirty()}
   }
-  const text=input(editor,builtin?'内置提示词 · 只读':'提示词正文',p.text,'area')
-  text.rows=16;text.readOnly=builtin;text.spellcheck=false
-  if(!builtin)text.oninput=()=>{p.text=text.value;dirty()}
+  if(p.messages)sequenceEditor(editor,p,builtin,dirty)
+  else{
+   const text=input(editor,builtin?'内置提示词 · 只读':'提示词正文',p.text,'area')
+   text.rows=16;text.readOnly=builtin;text.spellcheck=false
+   if(!builtin){
+    text.oninput=()=>{p.text=text.value;dirty()}
+    if(data.multiMessage)editor.append(button('转换为多条消息',()=>{
+     p.messages=planSequence(p.task,p.text);p.priorCount=25;delete p.text
+     render(id);dirty()
+    }))
+   }
+  }
   const selected=data.active[key()]===id
   const use=button(selected?'已选用':'选用此方案',()=>{data.active[key()]=id;render(id);dirty()},!selected)
   use.disabled=selected
@@ -857,8 +987,10 @@ async function promptPanel(c,epoch){
    }
   }))
   row(editor,...actions)
-  if(key()!=='test'){
-   const root=key()==='small'?'Memory、Thing、Floor、Tag、Content':'Operations 与操作行'
+  if(p.messages){
+   editor.append(make('p','',builtin?'复制为自定义后即可编辑、排序、添加或删除消息。':'保存后可在「任务」中预览实际请求。'))
+  }else if(key()!=='test'){
+   const root=key()==='small'?(data.multiMessage?'Memory、Thing、Tag、Content':'Memory、Thing、Floor、Tag、Content'):'Operations 与操作行'
    editor.append(make('p','','保留 '+root+' 等输出格式。{{start}} 和 {{end}} 会替换为本批首末楼号，缺少时自动补充楼层范围。'))
    const after=fold(editor,'调用时追加的内容','先追加「任务绑定」中的补充提示词，再附上清洗后的素材。可在日志查看实际发送的完整提示词。')
    after.append(make('pre','',c.extra?.[key()]||'（无补充提示词）'),make('p','',key()==='small'?'本批原文与此前最多 25 条事件摘要。':'当前表格、锁定路径、本批原文和此前最多 5 楼参考消息。'))
@@ -1108,9 +1240,9 @@ function settings(c,admin){
     const saved=c.profiles.find(x=>x.id===ref.id)
     if(saved?.kind!=='st')throw Error('请先保存连接')
     const plans=await rpc('promptPlans')
-    const content=[...plans.builtins,...plans.custom].find(x=>x.task==='test'&&x.id===plans.active.test).text
+    const sequence=connectionMessages(plans)
     const params=Object.fromEntries(Object.entries({temperature:saved.temperature,top_k:saved.topK,top_p:saved.topP}).filter(([,v])=>Number.isFinite(v)))
-    const data=await ctx().ConnectionManagerRequestService.sendRequest(saved.model,[{role:'user',content}],128,{stream:false,extractData:true,includePreset:false},params)
+    const data=await ctx().ConnectionManagerRequestService.sendRequest(saved.model,sequence,128,{stream:false,extractData:true,includePreset:false},params)
     if(!data?.content)throw Error('未收到正文')
     item.append(make('p','',data.content.slice(0,200)))
    }else item.append(make('p','',(await rpc('test',{profile:ref.id})).text))
@@ -1152,7 +1284,7 @@ function sourceLabel(r){
   if(spans.length&&spans.at(-1)[1]+1===n)spans.at(-1)[1]=n
   else spans.push([n,n])
  }
- return spans.map(([a,b])=>rangeLabel(a,b)).join('、')
+ return (r.batchSource?'批次 · ':'')+spans.map(([a,b])=>rangeLabel(a,b)).join('、')
 }
 async function idleChat(chat){
  if(!same(chat)||active.has(chat)||ctx().isGenerating?.())throw Error('请在当前聊天空闲时操作')
@@ -1166,7 +1298,7 @@ async function finishLibrary(chat){
  await show('library')
 }
 function sliceLibrary(data,chat){
- const box=card(main,'记忆切片','展开事件可编辑正文、细节或重做所属的小总结。')
+ const box=card(main,'记忆切片','标有「批次」的楼层由程序统一绑定。展开事件可编辑正文、细节或重做本批。')
  const rows=new Map(data.rows.map(r=>[r.id,r]))
  const parts=new Map(),ranges=new Map()
  for(const b of data.batches)for(const id of b.events)ranges.set(id,b)
@@ -2010,8 +2142,8 @@ async function sitePanel(c,admin,scopes,epoch){
     test.textContent='正在测试…'
     try{
      if(saved.kind==='st'){
-      const content=[...plans.builtins,...plans.custom].find(x=>x.task==='test'&&x.id===plans.active.test).text
-      const out=await ctx().ConnectionManagerRequestService.sendRequest(saved.model,[{role:'user',content}],128,{stream:false,extractData:true,includePreset:false})
+      const sequence=connectionMessages(plans)
+      const out=await ctx().ConnectionManagerRequestService.sendRequest(saved.model,sequence,128,{stream:false,extractData:true,includePreset:false})
       test.textContent=out?.content?.slice(0,160)||'未收到内容'
      }else test.textContent=(await rpc('test',{profile:p.id})).text
     }catch(e){test.textContent=e.message}
