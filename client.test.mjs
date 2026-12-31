@@ -22,7 +22,7 @@ function fixture(){
   chat:Array.from({length:27},(_,i)=>({name:'甲',mes:'第'+(i+1)+'层'})),
   characterId:0,characters:[{avatar:'test'}],getCurrentChatId:()=> 'test',
   registerMacro:(k,v)=>{macros[k]=v},eventSource:{on:(k,v)=>{events[k]=v}},
-  eventTypes:{CHAT_CHANGED:'switch',GENERATION_ENDED:'end'},getRequestHeaders:()=>({})
+  eventTypes:{CHAT_CHANGED:'switch',GENERATION_ENDED:'end',MESSAGE_SENT:'sent',MESSAGE_RECEIVED:'received'},getRequestHeaders:()=>({})
  }
  const env={
   Option:class{constructor(text,value){this.text=text;this.value=value}},
@@ -37,8 +37,8 @@ function fixture(){
    const b=JSON.parse(opts.body)
    requests.push(b)
    const payload={
-    config:{ver:file.version,config:{assign:{},period:{table:10,small:20,large:100}}},
-    sync:{revision:0,until:{small:20,table:10,large:0},counts:[1,1,0],fork:null,len:27},
+    config:{ver:file.version,config:{assign:{},delay:{table:0,small:0,large:0},period:{table:10,small:20,large:100}}},
+    sync:{revision:0,plan:{small:{},large:{},table:{}},until:{small:20,table:10,large:0},counts:[1,1,0],fork:null,len:27},
     recall:{yaml:'事件',table:'表格',until:{small:20}},
     demo:{chosen:[],channels:[],yaml:''},
     rules:{global:[],local:[],rulesVersion:'a'},
@@ -181,4 +181,77 @@ test('overview switches save per chat, allow cancellation and never use checkbox
  auto.onclick()
  assert.equal(c.chatMetadata.memoirAuto,true)
  assert.equal(saved,2)
+})
+test('87 floors with 80 summarized keeps 76–80 plus all seven unsummarized messages',async()=>{
+ const {env,c,intercept}=fixture()
+ c.chat=Array.from({length:87},(_,i)=>({name:'甲',mes:String(i+1)}))
+ const fetch=env.fetch
+ let small=80
+ env.fetch=async(url,opts)=>{
+  const res=await fetch(url,opts)
+  if(JSON.parse(opts.body).action==='recall')res.json=()=>({until:{small,table:87,large:0}})
+  return res
+ }
+ for(const [n,start] of [[80,76],[4,1],[0,1],[88,1],[87,83]]){
+  small=n
+  const copy=structuredClone(c.chat)
+  await intercept(copy)
+  assert.deepEqual(copy,c.chat.slice(start-1))
+  assert.equal(c.chat.length,87)
+ }
+})
+test('message events start only due batches, never send delayed floors or repeat on a second event',async()=>{
+ const {env,c,events}=fixture()
+ c.chat.length=21
+ c.chatMetadata.memoirAuto=true
+ let progress=0
+ const starts=[]
+ env.setTimeout=(fn,ms)=>setTimeout(fn,ms===350?4:1)
+ env.fetch=async(url,opts)=>{
+  const b=JSON.parse(opts.body)
+  let out
+  if(b.action==='sync'){
+   out={revision:0,len:b.hashes.length,until:{small:progress},plan:{small:{end:20,ready:!progress&&b.hashes.length>=22},table:{},large:{}}}
+  }else if(b.action==='start'){
+   starts.push(b)
+   progress=b.end
+   out={id:'job'}
+  }else if(b.action==='logs')out=[{id:'job',status:'done'}]
+  return {ok:true,json:async()=>out}
+ }
+ const settle=()=>new Promise(r=>setTimeout(r,30))
+ events.sent()
+ await settle()
+ assert.equal(starts.length,0)
+ c.chat.push({mes:'第22层',name:'甲',is_user:true})
+ events.sent();events.received();events.end()
+ await settle()
+ assert.equal(starts.length,1)
+ assert.equal(starts[0].scheduled,true)
+ assert.equal(starts[0].messages.length,20)
+ assert.equal(starts[0].messages.at(-1).floor,20)
+ assert.equal(starts[0].start,1)
+ assert.equal(starts[0].end,20)
+})
+test('retaining zero hides all covered text only; per-chat retention and hiding are independent',async()=>{
+ const {env,c,intercept}=fixture()
+ c.chat=Array.from({length:87},(_,i)=>({name:'甲',mes:String(i+1)}))
+ const fetch=env.fetch
+ env.fetch=async(url,opts)=>{
+  const res=await fetch(url,opts)
+  if(JSON.parse(opts.body).action==='recall')res.json=()=>({until:{small:80}})
+  return res
+ }
+ for(const [keep,first] of [[0,81],[1,80],[5,76],[12,69],[100,1],[undefined,76],[-1,76]]){
+  c.chatMetadata.memoirKeep=keep
+  const copy=structuredClone(c.chat)
+  await intercept(copy)
+  assert.equal(copy[0].mes,String(first))
+  assert.deepEqual(copy,c.chat.slice(first-1))
+ }
+ c.chatMetadata.memoirKeep=0
+ c.chatMetadata.memoirHide=false
+ const copy=structuredClone(c.chat)
+ await intercept(copy)
+ assert.deepEqual(copy,c.chat)
 })

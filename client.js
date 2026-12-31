@@ -1,8 +1,8 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.3',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.4',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const names={table:'增量填表',small:'事件与细节',large:'故事线',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
-const active=new Set(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
+const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
 let cache={},timer,view='overview',generation=0,pageId=0
 const messages=()=>ctx().chat.filter(m=>!m.is_system&&typeof m.mes==='string'&&m.mes.trim())
 function identity(){
@@ -50,41 +50,155 @@ async function viaST(chat,job){
   await rpc('repair',{chat,id:job.id,text,fromProvider:true})
  }catch(e){await rpc('fail',{chat,id:job.id}).catch(()=>{});notify(e)}
 }
-async function start(state,kind,end){
+async function start(state,kind,end,scheduled=false){
  const {chat,revision,scope}=state
  if(!same(chat))throw Error('聊天已切换')
  const lo=Math.max(1,state.until[kind]+1-(kind==='table'?5:0))
  const slice=kind==='large'?[]:messages().slice(lo-1,end).map((m,i)=>({floor:lo+i,name:m.name,text:m.mes,speaker:m.is_user?'user':'ai'}))
- const r=await rpc('start',{chat,scope,kind,revision,end,messages:slice})
+ const r=await rpc('start',{chat,scope,kind,revision,start:state.until[kind]+1,end,scheduled,messages:slice})
  if(r.prompt)void viaST(chat,r)
  return r.id
 }
-async function maintain(manual=false){
- if(!manual&&!ctx().chatMetadata.memoirAuto)return
+const kinds=['table','small','large']
+let entryTimer,entryEpoch=0,checking=false,question=null,deferred=null
+function delayAuto(){
+ return checking||!!question||(deferred&&same(deferred.chat)&&messages().length<=deferred.len)
+}
+function enterChat(){
+ clearTimeout(entryTimer);clearTimeout(autoTimer)
+ const epoch=++entryEpoch
+ question?.close()
+ question=null;deferred=null;checking=false
+ const c=ctx()
+ if(!c.getCurrentChatId?.())return
  const {chat}=identity()
- if(active.has(chat))return
- active.add(chat)
- try{
-  const {config:c}=await rpc('config')
-  for(let i=0;i<60&&same(chat);i++){
-   if(!manual&&!ctx().chatMetadata.memoirAuto)break
+ checking=true
+ entryTimer=setTimeout(async()=>{
+  try{
+   if(epoch!==entryEpoch||!same(chat)||!messages().length||ctx().isGenerating?.())return
+   const {ver,config}=await rpc('config')
+   if(epoch!==entryEpoch||!same(chat)||ver!==VERSION||!kinds.some(k=>config.assign[k]))return
    const s=await sync()
-   const tasks=['table','small','large'].filter(k=>c.assign[k]&&s.until[k]+c.period[k]<=(k==='large'?s.until.small:s.len))
+   if(epoch===entryEpoch&&!active.has(chat)&&kinds.some(k=>s.plan[k].count))askRun(s,config,true)
+  }catch(e){if(epoch===entryEpoch)console.warn('[拾忆] 进度检查',e.message)}
+  finally{if(epoch===entryEpoch)checking=false}
+ },550)
+}
+const jobNames={table:'记忆表格',small:'小总结',large:'大总结'}
+function askRun(s,config,onEntry=false){
+ if(!same(s.chat)||question||active.has(s.chat))return
+ const items=kinds.filter(k=>config.assign[k])
+ const due=items.filter(k=>s.plan[k].count>0)
+ const dialog=make('dialog','mm-ask')
+ dialog.id='st-memoir-ask'
+ dialog.setAttribute('aria-label','拾忆 · 立即总结')
+ const total=due.reduce((n,k)=>n+s.plan[k].count,0)
+ dialog.append(make('small','','拾忆　·　当前聊天 '+s.len+' 楼'))
+ dialog.append(make('h3','',total?'有 '+total+' 批记忆待处理':'当前没有到期任务'))
+ const limits={}
+ for(const k of due){
+  const p=s.plan[k]
+  limits[k]=p.projected
+  dialog.append(make('p','',jobNames[k]+'　'+p.start+'–'+p.projected+' 楼　·　'+p.count+' 批'))
+ }
+ const controls=make('div','mm-actions')
+ const close=()=>{
+  if(question!==dialog)return
+  question=null;dialog.close()
+ }
+ const later=()=>{
+  if(onEntry)deferred={chat:s.chat,len:s.len}
+  close()
+ }
+ dialog.oncancel=e=>{e.preventDefault();later()}
+ dialog.onclose=()=>{if(question===dialog)question=null;dialog.remove()}
+ if(total){
+  dialog.append(make('small','','只处理到期批次，顺延楼层保留。将向已绑定的模型发送素材，可能产生费用。'))
+  controls.append(button('稍后',later),button('立即总结',()=>{
+   if(!same(s.chat)){close();return}
+   if(ctx().isGenerating?.()){dialog.querySelector('h3').textContent='请等待本轮生成结束';return}
+   close();deferred=null
+   void maintain(limits).catch(notify)
+  },true))
+ }else{
+  dialog.append(make('p','',items.length?'如需提前处理尚未到期的楼层，请点对应任务旁的「提前」。':'请先在「连接」中为任务绑定模型。'))
+  controls.append(button('知道了',close))
+  if(!items.length)controls.append(button('配置模型',()=>{close();return show('settings')},true))
+ }
+ dialog.append(controls)
+ question=dialog
+ document.body.append(dialog);dialog.showModal()
+}
+let autoTimer
+function wakeAuto(){
+ clearTimeout(autoTimer)
+ if(!ctx().chatMetadata?.memoirAuto||!ctx().getCurrentChatId())return
+ const {chat}=identity()
+ autoTimer=setTimeout(()=>{
+  if(same(chat)&&messages().length&&!ctx().isGenerating?.())void maintain().catch(notify)
+ },350)
+}
+async function maintain(manual=false,sent=false){
+ if(!manual&&(!ctx().chatMetadata?.memoirAuto||delayAuto()))return
+ const {chat}=identity()
+ if(active.has(chat)){
+  active.get(chat).again=true
+  return
+ }
+ const run={again:false,initialLength:messages().length}
+ const control=win.open&&view==='overview'?main.querySelector?.('.mm-now'):null
+ if(control){control.disabled=true;control.textContent='处理中…'}
+ active.set(chat,run)
+ const failed=new Set()
+ let changed=false
+ try{
+  while(same(chat)&&(manual||ctx().chatMetadata.memoirAuto)){
+   // MESSAGE_SENT arrives before the assistant starts streaming. Subsequent
+   // passes wait for a finished message rather than counting a partial reply.
+   if(!sent&&ctx().isGenerating?.())break
+   sent=false
+   run.again=false
+   const s=await sync()
+   if(!manual&&(!ctx().chatMetadata.memoirAuto||delayAuto()))break
+   const tasks=kinds.filter(k=>s.plan[k].ready&&!failed.has(k)&&(!manual||s.plan[k].end<=manual[k]))
    if(!tasks.length)break
    const results=await Promise.allSettled(tasks.map(async k=>{
-    const id=await start(s,k,s.until[k]+c.period[k])
+    const id=await start(s,k,s.plan[k].end,true)
     for(let j=0;j<1200;j++){
      await sleep(1000)
+     if(!same(chat))return
      const row=(await rpc('logs',{chat})).find(l=>l.id===id)
-     if(row?.status==='done')return
+     if(row?.status==='done'){changed=true;return}
      if(!['running','browser'].includes(row?.status))throw Error(row?.error||'后台任务中止')
     }
     throw Error('等待超时，请检查任务日志')
    }))
-   const error=results.find(x=>x.status==='rejected')
-   if(error)throw error.reason
+   results.forEach((result,i)=>{
+    if(result.status==='rejected'){
+     failed.add(tasks[i])
+     notify(Error(names[tasks[i]]+' · '+result.reason.message))
+    }
+   })
   }
- }finally{active.delete(chat)}
+ }finally{
+  active.delete(chat)
+  if(control){control.disabled=false;control.textContent='立即总结'}
+  if(same(chat)){
+   if((run.again||manual&&changed&&messages().length>run.initialLength)&&!failed.size)wakeAuto()
+   if(changed&&!failed.size)globalThis.toastr?.success('到期批次已处理','拾忆')
+   if(win.open&&view==='overview'){
+    const now=main.querySelector?.('.mm-now')
+    if(now){now.disabled=false;now.textContent='立即总结'}
+    if(changed&&!main.querySelector?.('details[open]')&&!document.activeElement?.matches?.('input,textarea,select'))void show('overview')
+   }
+  }
+ }
+}
+function keepCount(m){
+ return Number.isSafeInteger(m.memoirKeep)&&m.memoirKeep>=0?m.memoirKeep:5
+}
+function hiddenCount(summarized,length,keep){
+ return Number.isInteger(summarized)&&summarized<=length?Math.max(0,summarized-keep):0
 }
 async function extract(pattern,query){
  if(!pattern)return ''
@@ -111,8 +225,8 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
   if(!same(s.chat)||id!==generation)return
   cache={chat:s.chat,...r}
   if(r.warning)globalThis.toastr?.warning(r.warning,'拾忆')
-  if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>5){
-   const cutoff=Math.min(r.until.small-5,available.length-5)
+  if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>0){
+   const cutoff=hiddenCount(r.until.small,available.length,keepCount(c.chatMetadata))
    if(cutoff<=0)return
    const valid=available.slice(0,cutoff).every((m,i)=>core[i]&&!core[i].is_system&&(core[i].original_mes??core[i].mes)===m.mes)
    if(valid)core.splice(0,cutoff)
@@ -222,6 +336,46 @@ function fold(parent,title,copy){
  parent.append(d)
  return d
 }
+function scheduleEditor(task,config,s,titles){
+ const editor=fold(task,'周期与顺延','全局设置。顺延只推迟触发，不扩大本批范围。大总结还要等小总结覆盖对应楼层。')
+ const fields={}
+ for(const k of kinds){
+  const box=make('div','mm-cycle')
+  box.append(make('b','',titles[k]))
+  const period=input(box,'周期（楼）',config.period[k],'number')
+  const delay=input(box,'顺延（楼）',config.delay[k],'number')
+  period.min=1;period.max=2000;delay.min=0
+  for(const el of [period,delay])el.inputMode='numeric'
+  const sample=make('small')
+  function preview(){
+   const p=+period.value,d=+delay.value
+   if(!period.value||!delay.value||!Number.isInteger(p)||p<1||p>2000||!Number.isSafeInteger(d)||d<0){
+    sample.textContent='周期填 1–2000 的整数，顺延填非负整数'
+    return false
+   }
+   const end=(Math.floor(s.until[k]/p)+1)*p
+   sample.textContent='第 '+[end+d,end+p+d,end+2*p+d].join('、')+' 楼触发 · 下批 '+(s.until[k]+1)+'–'+end+' 楼'
+   return true
+  }
+  period.oninput=delay.oninput=preview
+  preview()
+  fields[k]={period,delay,preview}
+  box.append(sample);editor.append(box)
+ }
+ const status=make('p')
+ editor.append(status,button('保存周期与顺延',async()=>{
+  const period={},delay={}
+  for(const k of kinds){
+   const f=fields[k]
+   if(!f.preview()){status.textContent='请检查'+titles[k]+'的周期和顺延';return}
+   period[k]=+f.period.value;delay[k]=+f.delay.value
+  }
+  await rpc('saveSchedule',{period,delay})
+  globalThis.toastr?.success('已保存周期与顺延','拾忆')
+  wakeAuto()
+  await show('overview')
+ },true))
+}
 function overview(s,m,config,ver){
  const {chat}=s
  const cover=card(main,'当前聊天　·　'+s.len+' 楼')
@@ -238,7 +392,7 @@ function overview(s,m,config,ver){
  function toggle(key,title,description,warning){
   const el=switchRow(f,title,m[key])
   el.classList.add('mm-setting')
-  el.children[0].append(make('small','',description))
+  if(description)el.children[0].append(make('small','',description))
   el.onToggle=next=>{
    if(!same(chat)||next&&warning&&!confirm(warning))return false
    const old=m[key]
@@ -246,12 +400,52 @@ function overview(s,m,config,ver){
     m[key]=next
     ctx().saveMetadataDebounced()
     hint.textContent='已保存'
+    if(key==='memoirAuto'){deferred=null;wakeAuto()}
    }catch(e){m[key]=old;notify(e);return false}
   }
+  return el
  }
  toggle('memoirOn','启用召回','生成前检索相关往事，最多 25 个事件')
- toggle('memoirHide','隐藏已总结原文','保留最近 5 楼和全部未总结内容','请先确认已开启召回，并在世界书或预设中加入记忆宏。只从生成请求中隐藏已总结的旧楼层。')
- toggle('memoirAuto','自动维护','生成结束后补齐历史，可能产生费用','将从已保存的进度开始补齐历史，给配置的模型发送聊天素材，可能产生费用。继续？')
+ const hide=toggle('memoirHide','隐藏已总结原文','启用召回后生效，未总结正文始终保留','请先确认已开启召回，并在世界书或预设中加入记忆宏。只从生成请求中隐藏已总结的旧楼层。')
+ const keepBox=make('div','mm-keep')
+ const keep=input(keepBox,'保留已总结正文（楼）',keepCount(m),'number')
+ keep.min=0;keep.step=1;keep.inputMode='numeric'
+ const info=make('small')
+ keepBox.append(info);f.append(keepBox)
+ function previewKeep(){
+  const n=+keep.value
+  if(!keep.value||!Number.isSafeInteger(n)||n<0){
+   info.textContent='请填写非负整数'
+   return false
+  }
+  const done=s.until.small,hidden=hiddenCount(done,s.len,n)
+  const range=(a,b)=>a===b?'第 '+a+' 楼':'第 '+a+'–'+b+' 楼'
+  const parts=[]
+  if(!n)parts.push('衔接关闭')
+  if(done>hidden)parts.push('衔接'+range(hidden+1,done))
+  if(s.len>done)parts.push('未总结'+range(done+1,s.len)+'全部保留')
+  if(hidden===s.len)parts.push('全部正文均已总结，将全部隐藏')
+  info.textContent=parts.join(' · ')
+  return true
+ }
+ keep.oninput=()=>{
+  if(!same(chat)||!previewKeep())return
+  const old=m.memoirKeep
+  try{
+   m.memoirKeep=+keep.value
+   ctx().saveMetadataDebounced()
+   hint.textContent='已保存'
+  }catch(e){m.memoirKeep=old;keep.value=keepCount(m);previewKeep();notify(e)}
+ }
+ keep.onblur=()=>{if(!previewKeep()){keep.value=keepCount(m);previewKeep()}}
+ previewKeep()
+ keepBox.hidden=!m.memoirHide
+ const toggleHide=hide.onToggle
+ hide.onToggle=next=>{
+  if(toggleHide(next)===false)return false
+  keepBox.hidden=!next
+ }
+ toggle('memoirAuto','自动维护','自动填表、总结并补齐到期批次，可能产生费用','将从已保存的进度开始补齐历史，给配置的模型发送聊天素材，可能产生费用。继续？')
  const opts=fold(f,'注入宏与召回关键词','将以下两个宏各放进世界书或预设一次。')
  opts.append(make('pre','','{{memory_table}}\n{{memory_recall}}'))
  const re=input(opts,'补充关键词正则 · 读取捕获组，留空关闭',m.memoirPattern)
@@ -264,24 +458,34 @@ function overview(s,m,config,ver){
  }))
  const task=card(grid,'记忆任务')
  const titles={table:'记忆表格',small:'小总结',large:'大总结',embedding:'向量索引'}
- const due=[]
+ scheduleEditor(task,config,s,titles)
+ const now=button(active.has(chat)?'处理中…':'立即总结',async()=>{
+  if(!same(chat))throw Error('聊天已切换')
+  if(ctx().isGenerating?.())throw Error('请等待本轮生成结束')
+  const {config:latest}=await rpc('config')
+  askRun(await sync(),latest)
+ },true)
+ now.classList.add('mm-now')
+ now.disabled=active.has(chat)
+ task.children[0].append(now)
  for(const k of Object.keys(titles)){
-  const assigned=!!config.assign[k],vec=k==='embedding',hi=k==='large'?s.until.small:s.len
-  const last=vec?0:Math.min(hi,s.until[k]+config.period[k])
-  const ready=vec||last>s.until[k]
+  const assigned=!!config.assign[k],vec=k==='embedding',plan=s.plan[k]
+  const last=vec?0:plan.manualEnd
+  const ready=vec||last>=plan.start
   const desc=make('div','mm-description')
-  let info=vec?(assigned?s.index:'未绑定向量模型'):'每 '+config.period[k]+' 楼 · '+(s.until[k]?'已到 '+s.until[k]+' 楼':'尚未开始')
-  if(assigned&&!vec){
-   const target=k==='large'&&config.assign.small?s.until.small+Math.floor((s.len-s.until.small)/config.period.small)*config.period.small:hi
-   const n=Math.max(0,Math.floor((target-s.until[k])/config.period[k]))
-   if(n)due.push([titles[k],n])
-   if(ready)info='下批第 '+(s.until[k]+1)+' 至 '+last+' 楼'
-   else if(k==='large'&&s.until.small<s.len)info='等待小总结'
+  let info=assigned?s.index:'未绑定向量模型'
+  if(!vec){
+   info='每 '+config.period[k]+' 楼 · 顺延 '+config.delay[k]+' 楼'
+   if(assigned){
+    info+=' · '+(plan.ready?'已到期':s.len<plan.trigger?'第 '+plan.trigger+' 楼触发':'等待小总结')
+    info+='\n下批 '+plan.start+'–'+plan.end+' 楼'
+   }
   }
   desc.append(make('b','',titles[k]),make('small','',info))
-  const btn=button(!assigned?'配置':vec?'补建':ready?'执行':'已完成',async()=>{
+  const btn=button(!assigned?'配置':vec?'补建':ready?(plan.ready?'执行':'提前'):'等待',async()=>{
    if(!assigned)return show('settings')
    if(vec){await rpc('build',{chat});return show()}
+   if(!plan.ready&&!confirm('尚未到期，手动处理第 '+plan.start+'–'+last+' 楼？后续继续按原定周期触发。'))return
    await start(s,k,last);await show('logs')
   })
   btn.disabled=assigned&&!ready
@@ -290,13 +494,6 @@ function overview(s,m,config,ver){
   if(!assigned)btn.append(icon('arrow'))
   const line=make('div','mm-job')
   line.append(icon(k),desc,btn);task.append(line)
- }
- if(due.length){
-  const batch=button('补齐历史 · '+due.reduce((n,v)=>n+v[1],0)+' 批',async()=>{
-   if(!confirm('预计调用 '+due.map(([k,n])=>k+' '+n+' 批').join('、')+'，不计重试与向量化。将发送相关素材，可能产生费用。继续？'))return
-   void maintain(true).catch(notify);await show('logs')
-  },true)
-  task.append(batch)
  }
  if(s.fork!=null)task.append(make('p','','分支已复制前 '+s.fork+' 楼有效批次'))
  main.append(make('div','mm-version','前端 '+VERSION+'　·　后端 '+ver))
@@ -349,8 +546,8 @@ function settings(c,admin){
  const form=card(main,'连接中心','密钥保存在酒馆用户目录。外部接口接收相应的正文或向量化文本。请使用可信接口。'+(admin?'':' 非管理员限用酒馆连接。'))
  const list=make('div'),refs=[]
  form.append(list)
- const bindings=card(main,'任务绑定','三个任务独立运行。填表额外读取前 5 楼，只有本批允许更新。')
- const selects={},periods={},extra={}
+ const bindings=card(main,'任务绑定','在概览的「周期与顺延」中设置时间。填表另读此前 5 楼作参考。')
+ const selects={},extra={}
  function choices(){
   for(const [key,el] of Object.entries(selects)){
    const old=el.dataset.ready?el.value:c.assign[key]||''
@@ -400,8 +597,7 @@ function settings(c,admin){
  for(const [k,n] of Object.entries(names)){
   selects[k]=input(bindings,n,c.assign[k],'select')
   if(k!=='embedding'){
-   const group=fold(bindings,'每 '+c.period[k]+' 楼 · 调整周期与提示词')
-   periods[k]=input(group,'周期（楼）',c.period[k],'number')
+   const group=fold(bindings,n+' · 补充提示词')
    extra[k]=input(group,'补充提示词',c.extra?.[k])
   }
  }
@@ -412,13 +608,13 @@ function settings(c,admin){
  const overrides=input(more,'任务覆盖 · table / small / large',fmt(c.overrides||{}),'area')
  const options=input(more,'评分参数 · budget 为总字符上限，0 不限',fmt({min:42,detail:46,sim:.35,limit:25,budget:0,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
-  const cfg={profiles:refs.map(r=>r.read()),period:{},extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:parseJSON(overrides.value),options:parseJSON(options.value)}
+  const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:parseJSON(overrides.value),options:parseJSON(options.value)}
   for(const k in selects){
    cfg.assign[k]=selects[k].value
-   if(periods[k]){cfg.period[k]=+periods[k].value;cfg.extra[k]=extra[k].value}
+   if(extra[k])cfg.extra[k]=extra[k].value
   }
   if(cfg.profiles.some(p=>!p.model||p.kind!=='st'&&!p.url))throw Error('请填写连接地址和模型')
-  await rpc('save',{config:cfg});globalThis.toastr?.success('配置已保存','拾忆');await show()
+  await rpc('save',{config:cfg});wakeAuto();globalThis.toastr?.success('配置已保存','拾忆');await show()
  },true)
  save.classList.add('save');main.append(save)
 }
@@ -561,11 +757,16 @@ function install(){
   const watcher=new MutationObserver(()=>{if(mount())watcher.disconnect()})
   watcher.observe(document.body,{childList:true,subtree:true})
  }
- c.eventSource.on(c.eventTypes.CHAT_CHANGED,()=>{generation++;cache={};if(win.open)win.close()})
- c.eventSource.on(c.eventTypes.GENERATION_ENDED,()=>{
-  const chat=ctx().chatId
-  setTimeout(()=>{if(ctx().chatId===chat)maintain().catch(notify)},400)
+ c.eventSource.on(c.eventTypes.CHAT_CHANGED,()=>{generation++;cache={};if(win.open)win.close();enterChat()})
+ if(c.eventTypes.MESSAGE_SENT)c.eventSource.on(c.eventTypes.MESSAGE_SENT,()=>{
+  clearTimeout(autoTimer)
+  clearTimeout(entryTimer);entryEpoch++;checking=false
+  void maintain(false,true).catch(notify)
  })
+ for(const key of ['GENERATION_ENDED','MESSAGE_RECEIVED','MESSAGE_EDITED','MESSAGE_DELETED','MESSAGE_SWIPED']){
+  if(c.eventTypes[key])c.eventSource.on(c.eventTypes[key],wakeAuto)
+ }
+ enterChat()
 }
 install()
 

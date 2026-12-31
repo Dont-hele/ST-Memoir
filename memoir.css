@@ -122,3 +122,24 @@ body:has(dialog.memoir[open]){overflow:hidden}
  #st-memoir-panel nav{justify-content:flex-start;gap:32px}
  #st-memoir-panel .memoir-main{padding-top:24px}
 }
+#st-memoir-panel .mm-cycle{display:grid;grid-template-columns:auto 1fr 1fr;gap:10px;align-items:center;margin:14px 0 18px}
+#st-memoir-panel .mm-cycle b{font-weight:500;font-size:.92em;padding-top:20px}
+#st-memoir-panel .mm-cycle label{margin:0;font-size:13px}
+#st-memoir-panel .mm-cycle small{grid-column:1/-1}
+#st-memoir-panel .mm-description small{white-space:pre-line}
+#st-memoir-panel .mm-job:first-of-type{border-top:1px solid var(--hair)}
+#st-memoir-panel .mm-keep{padding:0 0 11px;border-bottom:1px solid var(--hair)}
+#st-memoir-panel .mm-keep label{display:flex;align-items:center;justify-content:space-between;margin:0 0 6px;gap:8px}
+#st-memoir-panel .mm-keep input{width:74px;min-height:36px;padding:5px 8px;text-align:center;margin:0}
+#st-memoir-panel .mm-now{font-size:.85em;min-height:38px;padding:7px 13px}
+#st-memoir-panel .mm-fold>button.strong{width:100%;margin-bottom:12px}
+#st-memoir-ask{position:fixed;inset:0;width:min(88vw,350px);height:fit-content;max-height:85dvh;overflow:auto;margin:auto;box-sizing:border-box;padding:22px;border:0;border-radius:20px;color:var(--SmartThemeBodyColor,#26372f);background:var(--SmartThemeBlurTintColor,#f6f6f4);backdrop-filter:blur(30px);font:inherit;text-align:left;box-shadow:0 10px 50px #0002}
+#st-memoir-ask:not([open]){display:none}
+#st-memoir-ask[open]{display:block}
+#st-memoir-ask::backdrop{background:#10171666;backdrop-filter:blur(3px)}
+#st-memoir-ask h3{font-size:1.18em;margin:10px 0 14px}
+#st-memoir-ask p{font-size:.95em;margin:10px 0}
+#st-memoir-ask small{display:block;font-size:.85em;line-height:1.65;opacity:.8}
+#st-memoir-ask .mm-actions{display:flex;gap:10px;margin-top:18px}
+#st-memoir-ask button{flex:1;min-height:44px;margin:0;padding:8px;border:0;border-radius:12px;background:color-mix(in srgb,currentColor 8%,transparent);font:inherit;cursor:pointer;color:inherit;text-shadow:none}
+#st-memoir-ask button.strong{background:var(--SmartThemeBodyColor,#26372f);color:var(--SmartThemeBlurTintColor,#fff)}
