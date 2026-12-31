@@ -37,6 +37,7 @@ function fixture(){
    const b=JSON.parse(opts.body)
    requests.push(b)
    const payload={
+    promptPlans:{builtins:[{id:'natural',task:'small',name:'自然分片',text:'test'}],custom:[],active:{small:'natural'}},
     config:{ver:file.version,config:{assign:{},delay:{table:0,small:0},period:{table:10,small:20}}},
     cleanQuery:{messages:b.messages},
     syncNative:{queryWindow:{user:1,ai:1},revision:0,first:0,plan:{small:{},table:{}},until:{small:20,table:10},counts:[1,1,0],fork:null,len:27},
@@ -121,6 +122,7 @@ test('wand opens modal; sample rules sort by phase, persist under card and close
   if(el.textContent===s)return el
   for(const ch of el.children||[]){const result=find(ch,s);if(result)return result}
  }
+ await find(dialog,'方案').onclick()
  await find(dialog,'正则').onclick()
  await find(dialog,'＋ 排除状态栏示例').onclick()
  await find(dialog,'＋ 保留正文示例').onclick()
@@ -385,4 +387,35 @@ test('SillyTavern receives sampler fields in the fifth argument with explicit ze
  assert.equal(args[3].includePreset,false)
  assert.deepEqual(args[4],sampling)
  assert.equal(requests.at(-1).action,'repair')
+})
+
+test('native hide keeps N covered floors, respects manual hiding, restores only owned floors and rolls back on failure',async()=>{
+ const {env,c}=fixture(),orig=env.fetch
+ env.fetch=async(url,opts)=>{
+  const r=await orig(url,opts),data=await r.json()
+  return {...r,json:()=>({...data,covered:[[0,5],[9,20]],nativeHide:true})}
+ }
+ const {chat}=env.identity()
+ c.chat[3].is_system=true
+ c.chat[4].extra={type:'comment'}
+ c.saveChat=async()=>{}
+ await env.reconcileHide(chat)
+ assert.deepEqual([...env.ownedFloors()],[0,1,2,5,9,10,11,12,13,14,15])
+ c.chatMetadata.memoirKeep=0
+ await env.reconcileHide(chat)
+ assert.equal(env.ownedFloors().at(-1),20)
+ assert.ok(!c.chat[21].is_system)
+ c.saveChat=async()=>{throw Error('disk full')}
+ await assert.rejects(env.reconcileHide(chat,'restore'),/disk full/)
+ assert.equal(env.ownedFloors().length,16)
+ c.saveChat=async()=>{}
+ await env.reconcileHide(chat,'restore')
+ assert.equal(env.ownedFloors().length,0)
+ assert.equal(c.chat[3].is_system,true)
+})
+test('manual schedule includes #0 once and can process an uneven tail',()=>{
+ const {env}=fixture()
+ assert.equal(JSON.stringify(env.batchRanges(0,87,40,true)),'[[0,40],[41,80],[81,87]]')
+ assert.equal(JSON.stringify(env.batchRanges(81,87,40,false)),'[]')
+ assert.equal(env.batchRanges(0,666,20,true).length,34)
 })
