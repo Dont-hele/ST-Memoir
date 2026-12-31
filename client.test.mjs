@@ -38,10 +38,11 @@ function fixture(){
    requests.push(b)
    const payload={
     config:{ver:file.version,config:{assign:{},delay:{table:0,small:0},period:{table:10,small:20}}},
-    syncNative:{revision:0,first:0,plan:{small:{},table:{}},until:{small:20,table:10},counts:[1,1,0],fork:null,len:27},
+    cleanQuery:{messages:b.messages},
+    syncNative:{queryWindow:{user:1,ai:1},revision:0,first:0,plan:{small:{},table:{}},until:{small:20,table:10},counts:[1,1,0],fork:null,len:27},
     recall:{yaml:'事件',table:'表格',until:{small:20}},
     demo:{chosen:[],channels:[],yaml:''},
-    rules:{global:[],local:[],rulesVersion:'a'},
+    rules:{global:[],local:[],rulesVersion:'a',supportsSummary:true},
     saveRules:{rulesVersion:'b'},
     testRules:{text:b.text,steps:[]}
    }
@@ -73,7 +74,7 @@ test('hide only #0–15 through #20 summarized, preserve source and unsummarized
  assert.equal(core[0].mes,'第16层')
  assert.equal(core.length,12)
  assert.equal(c.chat.length,28)
- assert.equal(requests.at(-1).query,'甲 第25层\n甲 第26层\n甲 第27层')
+ assert.equal(requests.at(-1).query,'甲 第27层')
  assert.equal(macros.memory_recall(),'事件')
  assert.equal(macros.memory_table(),'表格')
  c.chatMetadata.integrity='two'
@@ -317,7 +318,7 @@ test('native messages include hidden dialogue, skip comments and notifications, 
   const res=await send(u,o)
   const b=JSON.parse(o.body)
   if(b.action==='config')res.json=()=>({ver:file.version,config:{assign:{small:'x'},period:{small:20,table:10},delay:{small:2,table:0}}})
-  if(b.action==='syncNative')res.json=()=>({first:0,revision:0,len:666,until:{small:-1,table:-1},counts:[0,0,0],plan:{small:{start:0,end:20,manualEnd:20,ready:true},table:{}},policies:{small:{ai:true,user:false},query:{ai:true,user:false}}})
+  if(b.action==='syncNative')res.json=()=>({queryWindow:{user:1,ai:1},first:0,revision:0,len:666,until:{small:-1,table:-1},counts:[0,0,0],plan:{small:{start:0,end:20,manualEnd:20,ready:true},table:{}},policies:{small:{ai:true,user:false},query:{ai:true,user:false}}})
   if(b.action==='start')res.json=()=>({id:'job'})
   if(b.action==='logs')res.json=()=>[]
   if(b.action==='recall')res.json=()=>({until:{small:600},covered:[[0,600]],yaml:'已召回'})
@@ -336,8 +337,38 @@ test('native messages include hidden dialogue, skip comments and notifications, 
  const core=structuredClone(c.chat.filter(m=>!m.is_system))
  c.chatMetadata.memoirKeep=0
  await intercept(core,0,null,'normal')
- assert.equal(requests.at(-1).query,'甲 楼662\n甲 楼664\n甲 楼666')
+ assert.equal(requests.at(-1).query,'甲 楼666')
  assert.equal(core[0].mes,'楼601')
  assert.equal(c.chat.length,667)
  assert.equal(c.chat[0].is_system,true)
+})
+
+test('independent query quotas preserve order and exclude hidden, tool and swipe targets',async()=>{
+ const {env,c,intercept,requests}=fixture()
+ c.chat=[{mes:'旧',name:'乙',is_user:true},{mes:'消息',name:'乙',is_user:true},
+  {mes:'前文',name:'甲'},{mes:'隐藏',name:'乙',is_user:true,is_system:true},
+  {mes:'接续',name:'甲'},{mes:'工具',name:'甲',extra:{tool_invocations:[]}},{mes:'最后',name:'丙'}]
+ const send=env.fetch
+ let queryWindow={ai:1,user:1}
+ env.fetch=async(url,opts)=>{
+  const res=await send(url,opts)
+  if(JSON.parse(opts.body).action==='syncNative'){
+   const s=await res.json()
+   res.json=()=>({...s,until:{small:-1,table:-1},queryWindow})
+  }
+  return res
+ }
+ const run=async(type='normal')=>{
+  await intercept(c.chat,0,null,type)
+  return requests.at(-1).query
+ }
+ assert.equal(await run(),'乙 消息\n丙 最后')
+ assert.equal(await run('swipe'),'乙 消息\n甲 接续')
+ queryWindow={ai:2,user:2}
+ assert.equal(await run(),'乙 旧\n乙 消息\n甲 接续\n丙 最后')
+ queryWindow={ai:0,user:1}
+ assert.equal(await run(),'乙 消息')
+ queryWindow={ai:0,user:0}
+ assert.equal(await run(),'')
+ assert.equal(requests.at(-2).action,'syncNative')
 })

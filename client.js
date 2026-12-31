@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.7',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.8',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -269,15 +269,20 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
   const s=await sync(), c=ctx()
   const available=messages().slice(0,type==='swipe'?-1:undefined)
   if(type==='swipe'&&Object.values(s.until).some(x=>x>=available.length))return
-  const batch=[]
-  for(let i=available.length-1;i>=0&&batch.length<3;i--){
-   if(selected(available[i],s.policies?.query,true))batch.unshift(asInput(available[i],i))
+  if(!s.queryWindow)throw Error('请更新拾忆后端并重启酒馆，以启用摘要召回')
+  const batch=[],left={...s.queryWindow}
+  if(s.policies?.query?.user===false)left.user=0
+  for(let i=available.length-1;i>=0&&(left.ai||left.user);i--){
+   if(!selected(available[i],s.policies?.query,true))continue
+   const item=asInput(available[i],i)
+   if(!left[item.speaker])continue
+   left[item.speaker]--
+   batch.unshift(item)
   }
-  const cleaned=s.cleanQuery?(await rpc('cleanQuery',{scope:s.scope,rulesVersion:s.rulesVersion,messages:batch})).messages:batch
+  const cleaned=batch.length?(await rpc('cleanQuery',{scope:s.scope,rulesVersion:s.rulesVersion,messages:batch})).messages:[]
   if(!same(s.chat)||id!==generation)return
   const q=cleaned.filter(m=>m.text.trim()).map(m=>m.name+' '+m.text).join('\n')
-  if(!q)return
-  const ex=await extract(c.chatMetadata.memoirPattern,q)
+  const ex=q&&await extract(c.chatMetadata.memoirPattern,q)
   const r=await rpc('recall',{chat:s.chat,scope:s.scope,rulesVersion:s.rulesVersion,revision:s.revision,query:q+(ex?'\n'+ex:'')})
   if(!same(s.chat)||id!==generation)return
   cache={chat:s.chat,...r}
@@ -1030,6 +1035,7 @@ async function rulesPanel(epoch){
  try{scope=identity().scope}catch{}
  const draft=await rpc('rules',{scope})
  if(epoch!==pageId)return
+ if(!draft.supportsSummary)throw Error('请先更新拾忆后端并重启酒馆，以保存摘要设置')
  const stages=[['table','填表'],['small','小总结'],['query','召回查询'],['output','模型返回']]
  const sources=[['ai','AI 消息'],['user','用户消息']]
  draft.presets??=[]
@@ -1105,6 +1111,46 @@ async function rulesPanel(epoch){
    if(reset){reset.hidden=selected[key]==null;parent.append(reset)}
    return value
   }
+  function queryFields(box,omit){
+   const settings={...draft.bindings,...selected}
+   const counts=make('div','mm-query-counts')
+   box.append(counts)
+   const keys=['userCount','aiCount','summaryRegex','bodyFallback']
+   const reset=local?button('条数与摘要设置跟随全局',()=>{
+    for(const k of keys)delete selected[k]
+    bindings();changed()
+   }):null
+   function edit(k,value){
+    selected[k]=value
+    if(reset)reset.hidden=false
+    stage.value='query';preview.value='actual'
+    speaker.value=k==='userCount'?'user':'ai'
+    changed()
+   }
+   let userCount
+   for(const [key,label] of [['userCount','用户消息（条）'],['aiCount','AI 摘要（条）']]){
+    const field=input(counts,label,settings[key]??1,'number')
+    field.min=0;field.max=20;field.step=1;field.inputMode='numeric'
+    field.oninput=()=>edit(key,field.value===''?'':Number(field.value))
+    if(key==='userCount'){
+     field.disabled=omit
+     userCount=field
+    }
+   }
+   box.append(make('p','','各取最近 0–20 条，填 0 跳过该来源。按原楼序合并为一次查询。'))
+   const area=fold(box,'摘要正则','直接匹配 AI 原消息，取第一个捕获组，无捕获组时取整段匹配。留空沿用任务预设的提取规则。')
+   const pattern=input(area,'表达式 · 不加两端斜杠',settings.summaryRegex?.pattern??'','area')
+   pattern.rows=3;pattern.spellcheck=false
+   pattern.placeholder=String.raw`例如 【摘要】([\s\S]*?)【结束】`
+   const flags=input(area,'标记 · 可用 g、i、m、s、u',settings.summaryRegex?.flags??'g')
+   flags.autocapitalize='off';flags.spellcheck=false
+   pattern.oninput=flags.oninput=()=>edit('summaryRegex',{pattern:pattern.value,flags:flags.value})
+   const fallback=switchRow(box,'无摘要时用小总结正则提取正文',settings.bodyFallback??false)
+   fallback.onToggle=v=>edit('bodyFallback',v)
+   box.append(make('p','','未命中时只对本楼回退。没有可用的提取规则或正文仍为空，就跳过本楼。'))
+   if(reset){reset.hidden=!keys.some(k=>selected[k]!=null);box.append(reset)}
+   return userCount
+  }
   for(const [key,title] of stages){
    if(key==='output'){choose(bindList,key,title,options,'legacy');continue}
    const box=make('div','mm-sources')
@@ -1112,7 +1158,9 @@ async function rulesPanel(epoch){
    box.append(lead);bindList.append(box)
    choose(box,key,'任务预设',options,'legacy')
    const user=choose(box,'user:'+key,'用户预设',[['follow','跟随任务'],...options],'follow')
-   user.disabled=flag(box,'omit:'+key,'排除用户消息',v=>{user.disabled=v})
+   let userCount
+   user.disabled=flag(box,'omit:'+key,'排除用户消息',v=>{user.disabled=v;if(userCount)userCount.disabled=v})
+   if(key==='query')userCount=queryFields(box,user.disabled)
    const extra=fold(box,'系统通知与注释','默认跳过。放行后，这些消息可能发送到配置的模型。')
    flag(extra,'system:'+key,'纳入系统通知')
    flag(extra,'comment:'+key,'纳入独立注释')
@@ -1164,11 +1212,11 @@ async function rulesPanel(epoch){
    const edited=preview.value==='edited'
    const use=edited?(activePreset()?group.value:'legacy'):picked
    const localBindings=edited?{...draft.localBindings,[key]:use,['user:'+key]:'follow',['omit:'+key]:false}:draft.localBindings
-   const out=await rpc('testRules',{...draft,localBindings,stage:key,speaker:speaker.value,text:sample.value})
+   const out=await rpc('testRules',{...draft,localBindings,edited,stage:key,speaker:speaker.value,text:sample.value})
    if(id!==seq||epoch!==pageId)return
-   if(out.excluded){result.textContent='（已排除）';report.textContent='此任务不接收用户消息';trace.textContent='';return}
+   if(out.excluded){result.textContent='（已排除）';report.textContent='此来源已排除或条数为 0';trace.textContent='';return}
    result.textContent=out.text||'（空）'
-   report.textContent=(draft.presets.find(p=>p.id===use)?.name||(use==='off'?'不清洗':'原有规则'))+' · '+sample.value.length+' → '+out.text.length+' 字符'
+   report.textContent=(out.via||draft.presets.find(p=>p.id===use)?.name||(use==='off'?'不清洗':'原有规则'))+' · '+sample.value.length+' → '+out.text.length+' 字符'
    if(!out.text.trim())report.textContent+=stage.value==='query'?' · 此楼不参与召回查询':' · 此结果会暂停提交'
    trace.textContent=out.steps.map(s=>s.mode==='extract'?'保留 · '+s.name+' 命中 '+s.count+' 处':({merge:'',remove:'排除 · ',replace:'替换 · '}[s.mode]||'')+s.name+' '+s.before+' → '+s.after).join('\n')||'无适用规则'
   }catch(e){if(id===seq){result.textContent='';trace.textContent='';report.textContent=e.message}}

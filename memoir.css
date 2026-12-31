@@ -156,3 +156,8 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-panel .mm-sources button:not(.mm-switch){font-size:.82em;color:var(--accent);min-height:34px;padding:5px 10px}
 #st-memoir-panel .mm-sources select:disabled{opacity:.5}
 #st-memoir-panel .mm-cover>p{position:relative;margin:0 0 12px;font-size:.81em;max-width:81%}
+#st-memoir-panel .mm-query-counts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:10px 0 0}
+#st-memoir-panel .mm-query-counts label{display:block;margin:0}
+#st-memoir-panel .mm-query-counts input:disabled{opacity:.5}
+#st-memoir-panel .mm-sources textarea{min-height:5em;font-family:monospace}
+#st-memoir-panel .mm-sources .mm-fold label{display:block;margin:10px 0}
