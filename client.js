@@ -1,6 +1,6 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.10',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver===VERSION
+const VERSION='0.1.0-alpha.10.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -1764,6 +1764,34 @@ function resetOptions(el,options,value){
 const newKey=()=> 'p'+Date.now().toString(36)+Math.random().toString(36).slice(2,8)
 const presetOptions=(c,k)=>c.profiles.filter(p=>(k==='embedding')===(p.kind==='embed')).map(p=>[p.id,p.name+' · '+(p.kind==='st'?'酒馆':p.model)])
 const planOptions=(plans,k)=>[...plans.builtins,...plans.custom].filter(p=>p.task===k).map(p=>[p.id,p.name])
+// A preset can only use saved credentials. Never forward an in-progress site form.
+const modelRequests=new WeakMap()
+function presetModels(site,protocol){
+ const kind=protocol==='embed'?'openai':protocol
+ let pending=modelRequests.get(site)
+ if(!pending){pending=new Map();modelRequests.set(site,pending)}
+ if(!pending.has(kind)){
+  const request=rpc('models',{site:{id:site.id,url:site.url,kind}})
+   .then(({models})=>{
+    if(!Array.isArray(models)||!models.length)throw Error('没有可用模型')
+    return models
+   }).finally(()=>pending.delete(kind))
+  pending.set(kind,request)
+ }
+ return pending.get(kind)
+}
+async function saveFavorite(site,id,add){
+ // Alpha 10 stores stars on the site. Merge into its current saved copy only.
+ const {config}=await rpc('config')
+ const item=config.sites.find(s=>s.id===site.id)
+ if(!item||item.url!==site.url||item.kind!==site.kind)throw Error('站点已变更，请重新进入设置')
+ const favorites=new Set(item.favorites)
+ if(add)favorites.add(id)
+ else favorites.delete(id)
+ item.favorites=[...favorites]
+ await rpc('save',{section:'sites',siteMode:true,item})
+ return item.favorites
+}
 async function sitePanel(c,admin,scopes,epoch){
  const plans=await rpc('promptPlans')
  if(epoch!==pageId)return
@@ -1773,6 +1801,7 @@ async function sitePanel(c,admin,scopes,epoch){
  else if(!settingsDraft.dirty&&!settingsDraft.busy)Object.assign(settingsDraft,{c,scopes})
  if(settingsJump){settingsDraft.screen=settingsJump;settingsJump=null}
  const draft=settingsDraft
+ const savedSites=new Map(c.sites.map(s=>[s.id,{...s}]))
  draft.saved??=new Set([...c.sites,...c.profiles].map(x=>x.id))
  c=draft.c;scopes=draft.scopes
  const bar=make('div','mm-sub'),box=make('div'),footer=make('div','rules-footer'),status=make('p','','全局设置')
@@ -1799,75 +1828,141 @@ async function sitePanel(c,admin,scopes,epoch){
   const key=field(el,s.hasKey?'密钥 · 留空沿用，输入 - 清除':'密钥',s,'key','password')
   const detail=fold(el,'自定义请求头','可选 JSON 对象。留空沿用，输入 - 清除。鉴权请使用密钥栏。')
   const headers=field(detail,'请求头（不回显已保存内容）',s,'headers','area')
-  const hint=make('p'),catalog=make('div')
-  const pull=button('拉取模型',async()=>{
-   const stamp=JSON.stringify([s.kind,s.url,s.key,s.headers])
-   hint.textContent='正在检查站点…'
-   try{
-    const {models}=await rpc('models',{site:{id:s.id,url:s.url,kind:s.kind,key:s.key,headers:s.headers}})
-    if(stamp!==JSON.stringify([s.kind,s.url,s.key,s.headers]))return
-    s.models=models;dirty(s.id);hint.textContent='连接成功 · '+models.length+' 个模型';listing()
-   }catch(e){hint.textContent=e.message+'。可手工添加模型 ID。'}
-  })
-  const listing=()=>{
-   catalog.replaceChildren()
-   if(!s.models?.length)return
-   const search=input(catalog,'搜索模型（'+s.models.length+'）','','search')
-   const list=make('div','mm-models')
-   catalog.append(list)
-   function draw(){
-    list.replaceChildren()
-    const fav=s.favorites||[]
-    const rows=s.models.filter(x=>x.toLowerCase().includes(search.value.toLowerCase())).sort((a,b)=>Number(fav.includes(b))-Number(fav.includes(a)))
-    for(const id of rows.slice(0,80)){
-     const item=make('div','row')
-     item.append(button(fav.includes(id)?'★':'☆',()=>{s.favorites=fav.includes(id)?fav.filter(x=>x!==id):[...fav,id];dirty(s.id);draw()}),button(id,()=>createPreset(s,id)))
-     list.append(item)
-    }
-    if(rows.length>80)list.append(make('p','','显示前 80 个，继续输入可缩小范围。'))
-   }
-   search.oninput=draw;draw()
-  }
-  for(const x of [kind,url,key,headers])x.addEventListener('input',()=>{s.models=[];hint.textContent='';listing()})
-  row(el,button('保存站点',()=>save('sites',s),true),pull);row(el,button('新建模型预设',()=>createPreset(s)))
-  el.append(hint,catalog);listing()
+  for(const x of [kind,url,key,headers])x.addEventListener('input',()=>{s.models=[]})
+  row(el,button('保存站点',()=>save('sites',s),true))
   const refs=c.profiles.filter(p=>p.siteId===s.id)
   el.append(make('p','','关联预设 · '+(refs.map(p=>p.name).join('、')||'暂无')))
-  row(el,button('复制站点',()=>{const copy={...s,id:newKey(),name:s.name+' 副本',key:'',headers:'',hasKey:false,hasHeaders:false,models:[]};c.sites.push(copy);draft.open=copy.id;dirty(copy.id);draw('sites')}),button('删除站点',async()=>{
+  row(el,button('复制站点',()=>{const copy={...s,id:newKey(),name:s.name+' 副本',key:'',headers:'',hasKey:false,hasHeaders:false,models:[],favorites:[]};c.sites.push(copy);draft.open=copy.id;dirty(copy.id);draw('sites')}),button('删除站点',async()=>{
    if(refs.length)throw Error('请先调整关联预设')
    if(confirm('确认删除站点？'))await save('sites',s,true)
   }))
  }
  function sites(){
-  const root=card(box,'站点管理','同一站点共用地址和密钥。点击模型直接创建预设，点星标置顶。复制站点不复制密钥。')
+  const root=card(box,'站点管理','保存后可在「模型预设」中选用此站点。多个预设可以共用地址和密钥。复制站点不复制密钥。')
   if(!admin){root.append(make('p','','非管理员请使用酒馆连接。'));return}
   root.append(button('＋ 新建站点',()=>{
    const s={id:newKey(),name:'站点 '+(c.sites.length+1),kind:'openai',url:''}
    c.sites.unshift(s);draft.open=s.id;dirty(s.id);draw('sites')
   },true))
   for(const s of c.sites)pickSite(s,root)
-  root.append(button('使用已有酒馆连接',()=>createPreset(null)))
  }
- function createPreset(site,id=''){
-  const p={id:newKey(),name:id||'模型预设 '+(c.profiles.length+1),model:site?id:stProfiles[0]?.id||'',siteId:site?.id,kind:site?(/embed|bge|e5-/i.test(id)?'embed':site.kind):'st',followProtocol:!!site}
+ function createPreset(){
+  const site=savedSites.size===1?savedSites.values().next().value:null
+  const p={id:newKey(),name:'模型预设 '+(c.profiles.length+1),model:'',siteId:site?.id,kind:site?.kind||(savedSites.size?'':'st'),followProtocol:!!site}
   c.profiles.unshift(p);draft.open=p.id;dirty(p.id);draw('profiles')
  }
  function presets(){
-  const root=card(box,'模型预设','参数留空沿用默认值，采样参数留空不发送。测试使用已保存版本，可能计费。')
-  root.append(button('＋ 新建预设',()=>createPreset(c.sites[0]),true))
-
+  const root=card(box,'模型预设','选择已保存的站点后自动拉取模型，点星标保存收藏。测试使用已保存的预设，可能计费。')
+  root.append(button('＋ 新建预设',createPreset,true))
+  const lists=new Map()
+  function modelPicker(sub,p,selected,el){
+   const model=field(sub,'模型 ID',p,'model')
+   model.placeholder='从列表选择或手动输入'
+   const protocol=p.followProtocol&&p.kind!=='embed'?selected.kind:p.kind
+   const standard=(protocol==='embed'?'openai':protocol)===selected.kind
+   let models=standard?selected.models||[]:[]
+   const pull=button('拉取模型',()=>load(true)),hint=make('p')
+   hint.setAttribute('role','status')
+   row(sub,pull)
+   sub.append(hint)
+   const picker=fold(sub,'选择模型')
+   const q=input(picker,'搜索模型','','search')
+   const list=make('div','mm-models');picker.append(list)
+   const live=()=>epoch===pageId&&sub.contains(picker)&&el.isConnected
+   async function star(id,add){
+    if(draft.busy)throw Error('正在保存，请稍候')
+    draft.busy=true
+    try{
+     const favorites=await saveFavorite(selected,id,add)
+     selected.favorites=favorites
+     const local=c.sites.find(s=>s.id===selected.id)
+     if(local)local.favorites=favorites
+     for(const refresh of lists.values())refresh()
+    }finally{draft.busy=false}
+   }
+   function filter(){
+    list.replaceChildren()
+    picker.hidden=!models.length
+    const fav=new Set(selected.favorites)
+    const rank=x=>fav.has(x)?0:p.kind==='embed'&&/embed|bge|e5-/i.test(x)?1:2
+    const text=q.value.trim().toLowerCase()
+    const rows=models.filter(id=>id.toLowerCase().includes(text)).sort((a,b)=>rank(a)-rank(b))
+    let shown=0
+    function more(){
+     for(const id of rows.slice(shown,shown+60)){
+      const marked=fav.has(id)
+      const toggle=button(marked?'★':'☆',()=>star(id,!marked))
+      toggle.setAttribute('aria-label',(marked?'取消收藏 ':'收藏 ')+id)
+      const pick=button(id,()=>{model.value=p.model=id;dirty(p.id);picker.open=false})
+      pick.setAttribute('aria-pressed',String(p.model===id))
+      row(list,toggle,pick)
+      shown++
+     }
+     if(shown<rows.length){
+      const next=button('显示更多',()=>{next.remove();more()})
+      list.append(next)
+     }
+    }
+    more()
+    if(!rows.length)list.append(make('p','','没有匹配的模型，可手填 ID。'))
+    list.scrollTop=0
+   }
+   q.oninput=e=>{e.stopPropagation();filter()}
+   picker.ontoggle=()=>{if(picker.open)filter()}
+   lists.set(p.id,()=>{if(picker.open)filter()})
+   let loading=false
+   async function load(expand){
+    if(!live()||loading)return
+    loading=true;pull.disabled=true;pull.textContent='正在拉取…'
+    hint.textContent='正在拉取模型…'
+    try{
+     const result=await presetModels(selected,protocol)
+     if(!live())return
+     models=result
+     if(standard){
+      selected.models=models
+      const local=c.sites.find(s=>s.id===selected.id)
+      if(local&&!draft.changes.has(local.id))local.models=models
+     }
+     hint.textContent='已拉取 '+models.length+' 个模型'
+     picker.hidden=false
+     if(picker.open)filter()
+     else if(expand)picker.open=true
+    }catch(e){
+     if(live())hint.textContent=e.message+'。'+(models.length?'已保留原列表。':'')+'可重试或手填模型 ID。'
+    }finally{
+     loading=false;pull.disabled=false;pull.textContent=models.length?'刷新模型':'拉取模型'
+    }
+   }
+   picker.hidden=!models.length
+   if(models.length)pull.textContent='刷新模型'
+   let started=false
+   const start=()=>{
+    if(started||!el.open||!live())return
+    started=true
+    if(!p.model||!models.length)void load(!p.model)
+   }
+   el.ontoggle=start
+   start()
+  }
   for(const p of c.profiles){
    const el=make('details'),summary=make('summary','',p.name)
    el.append(summary);el.open=p.id===draft.open;root.append(el)
    const name=field(el,'预设名称',p,'name')
    name.oninput=()=>{summary.textContent=name.value}
-   const site=input(el,'站点',p.kind==='st'?'':p.siteId,'select',[['','酒馆连接配置'],...c.sites.map(s=>[s.id,s.name])])
+   const choices=[['','酒馆连接配置'],...[...savedSites.values()].map(s=>[s.id,s.name])]
+   if(!p.kind)choices.unshift(['-','请选择站点'])
+   const site=input(el,'站点',!p.kind?'-':p.kind==='st'?'':p.siteId,'select',choices)
+   if(!p.kind)site.options[0].disabled=true
    const sub=make('div');el.append(sub)
    let params=()=>{}
 
    function render(){
     sub.replaceChildren()
-    const selected=c.sites.find(s=>s.id===site.value)
+    el.ontoggle=null;lists.delete(p.id)
+    if(!p.kind)return
+    const selected=savedSites.get(site.value)
+    if(site.selectedIndex<0){sub.append(make('p','','站点不存在，请重新选择。'));return}
     if(!selected){
      p.kind='st';delete p.siteId
      const which=field(sub,'酒馆连接',p,'model','select',stProfiles.map(x=>[x.id,x.name+(x.model?' · '+x.model:'')]))
@@ -1876,20 +1971,12 @@ async function sitePanel(c,admin,scopes,epoch){
     }else{
      p.siteId=selected.id
      const kind=input(sub,'模型协议',p.kind==='embed'?'embed':p.followProtocol?'follow':p.kind,'select',[['follow','跟随站点 · '+selected.kind],...protocols,['embed','OpenAI 兼容 Embedding']])
-     kind.onchange=()=>{params();p.followProtocol=kind.value==='follow';p.kind=p.followProtocol?selected.kind:kind.value;dirty(p.id);render()}
-     const model=field(sub,'模型 ID',p,'model')
-     if(selected.models?.length){
-      const picker=fold(sub,'从站点模型中选择')
-      const q=input(picker,'搜索模型','','search')
-      const list=make('div','mm-models');picker.append(list)
-      function filter(){
-       const fav=selected.favorites||[]
-       const rank=x=>fav.includes(x)?0:p.kind==='embed'&&/embed|bge|e5-/i.test(x)?1:2
-       const rows=selected.models.filter(id=>id.toLowerCase().includes(q.value.toLowerCase())).sort((a,b)=>rank(a)-rank(b))
-       list.replaceChildren(...rows.slice(0,80).map(id=>button((fav.includes(id)?'★ ':'')+id,()=>{model.value=p.model=id;picker.open=false;dirty(p.id)})))
-      }
-      q.oninput=filter;filter()
+     kind.onchange=()=>{
+      try{params()}catch(e){kind.value=p.kind==='embed'?'embed':p.followProtocol?'follow':p.kind;notify(e);return}
+      p.followProtocol=kind.value==='follow'
+      p.kind=p.followProtocol?selected.kind:kind.value;dirty(p.id);render()
      }
+     modelPicker(sub,p,selected,el)
     }
     if(p.kind==='embed'){
      const read=numberFields(sub,p,[['dimensions','向量维度',1,null,'模型默认'],['batch','每批切片',1,32,'默认 8']])
@@ -1910,10 +1997,14 @@ async function sitePanel(c,admin,scopes,epoch){
     sub.oninput=()=>{dirty(p.id);try{params()}catch{}}
     for(const sw of sub.querySelectorAll('button.mm-switch'))sw.addEventListener('click',()=>{dirty(p.id);params()})
    }
-   site.onchange=()=>{params();p.kind=c.sites.find(s=>s.id===site.value)?.kind||'st';p.followProtocol=true;p.model='';dirty(p.id);render()}
+   site.onchange=()=>{
+    try{params()}catch(e){site.value=p.siteId||'';notify(e);return}
+    p.kind=savedSites.get(site.value)?.kind||'st'
+    p.followProtocol=p.kind!=='st';p.model='';dirty(p.id);render()
+   }
    render()
    const test=make('p')
-   row(el,button('保存预设',()=>{params();return save('profiles',p)},true),button('测试已保存预设',async()=>{
+   row(el,button('保存预设',()=>{if(!p.kind||site.selectedIndex<0)throw Error('请先选择站点');params();return save('profiles',p)},true),button('测试已保存预设',async()=>{
     const saved=(await rpc('config')).config.profiles.find(x=>x.id===p.id)
     if(!saved)throw Error('请先保存预设')
     test.textContent='正在测试…'
@@ -1999,6 +2090,10 @@ async function sitePanel(c,admin,scopes,epoch){
   draft.busy=true
   try{
    const result=remove&&!draft.saved.has(id)?null:await rpc('save',payload)
+   if(section==='sites'){
+    if(remove)savedSites.delete(id)
+    else savedSites.set(id,{...result.config.sites.find(s=>s.id===id)})
+   }
    if(item&&snap===fmt(item)){
     const list=c[section],index=list.indexOf(item)
     if(remove){list.splice(index,1);draft.saved.delete(id);draft.open=null}

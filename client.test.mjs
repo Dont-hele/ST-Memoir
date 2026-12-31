@@ -419,3 +419,45 @@ test('manual schedule includes #0 once and can process an uneven tail',()=>{
  assert.equal(JSON.stringify(env.batchRanges(81,87,40,false)),'[]')
  assert.equal(env.batchRanges(0,666,20,true).length,34)
 })
+
+test('preset model discovery shares in-flight requests per saved site and protocol without sending drafts',async()=>{
+ const {env}=fixture(),calls=[]
+ const site={id:'a',url:'https://example.test/v1',kind:'openai',key:'draft',headers:'draft',models:['cached']}
+ env.fetch=async(_,options)=>{
+  calls.push(JSON.parse(options.body))
+  return {ok:true,json:async()=>({models:['model']})}
+ }
+ const first=env.presetModels(site,'openai')
+ assert.equal(first,env.presetModels(site,'embed'))
+ await Promise.all([first,env.presetModels(site,'gemini'),env.presetModels({...site,id:'b'},'openai')])
+ assert.deepEqual(calls.map(x=>x.site.kind),['openai','gemini','openai'])
+ assert.deepEqual(calls[0],{action:'models',site:{id:'a',url:site.url,kind:'openai'}})
+ await env.presetModels(site,'openai')
+ assert.equal(calls.length,4)
+})
+test('failed discovery is retryable and does not clear a saved catalog',async()=>{
+ const {env}=fixture(),site={id:'s',kind:'openai',models:['old']}
+ env.fetch=async()=>({ok:false,json:async()=>({error:'HTTP 403'})})
+ await assert.rejects(env.presetModels(site,'openai'),/403/)
+ assert.deepEqual(site.models,['old'])
+ env.fetch=async()=>({ok:true,json:async()=>({models:['new']})})
+ assert.deepEqual(await env.presetModels(site,'openai'),['new'])
+})
+test('favorite writes merge with saved settings and reject a changed endpoint',async()=>{
+ const {env}=fixture(),writes=[]
+ const saved={id:'a',name:'saved',url:'https://example.test/v1',kind:'openai',favorites:['first']}
+ const draft={...saved,name:'draft',key:'draft',headers:'draft'}
+ env.fetch=async(_,o)=>{
+  const b=JSON.parse(o.body)
+  if(b.action==='save')writes.push(b)
+  return {ok:true,json:async()=>({config:{sites:[structuredClone(saved)]}})}
+ }
+ await env.saveFavorite(draft,'second',true)
+ assert.deepEqual(writes[0].item,{...saved,favorites:['first','second']})
+ assert.equal(writes[0].section,'sites')
+ await env.saveFavorite(draft,'first',false)
+ assert.deepEqual(writes[1].item.favorites,[])
+ saved.url+='2'
+ await assert.rejects(env.saveFavorite(draft,'second',true),/站点已变更/)
+ assert.equal(writes.length,2)
+})
