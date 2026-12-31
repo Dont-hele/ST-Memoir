@@ -50,6 +50,8 @@ function fixture(){
    return {ok:true,json:async()=>payload[b.action]}
   }
  }
+ c.Popup={show:{confirm:async()=>env.confirm?.()?1:0}}
+ Object.assign(env,{TextDecoder,Headers,AbortSignal})
  vm.runInNewContext(js,env)
  return {env,c,events,requests,macros,host,body,intercept:env[file.generate_interceptor]}
 }
@@ -174,14 +176,14 @@ test('overview switches save per chat, allow cancellation and never use checkbox
  const [recall,,auto]=controls
  assert.equal(recall.type,'button')
  assert.equal(recall['aria-checked'],'true')
- recall.onclick()
+ await recall.onclick()
  assert.equal(recall['aria-checked'],'false')
  assert.equal(c.chatMetadata.memoirOn,false)
- auto.onclick()
+ await auto.onclick()
  assert.equal(auto['aria-checked'],'false')
  assert.equal(saved,1)
  env.confirm=()=>true
- auto.onclick()
+ await auto.onclick()
  assert.equal(c.chatMetadata.memoirAuto,true)
  assert.equal(saved,2)
 })
@@ -258,7 +260,7 @@ test('retaining zero hides all covered text only; per-chat retention and hiding 
  await intercept(copy)
  assert.deepEqual(copy,c.chat)
 })
-test('skip markers never hide unsummarized gaps before a later successful summary',async()=>{
+test('continued hiding fills gaps before later summary',async()=>{
  const {env,c,intercept}=fixture()
  const fetch=env.fetch
  env.fetch=async(url,opts)=>{
@@ -270,7 +272,7 @@ test('skip markers never hide unsummarized gaps before a later successful summar
   c.chatMetadata.memoirKeep=keep
   const copy=structuredClone(c.chat)
   await intercept(copy)
-  assert.deepEqual(copy,c.chat.slice(9,17).concat(c.chat.slice(start)))
+  assert.deepEqual(copy,c.chat.slice(start))
  }
 })
 test('open a slice by its text and redo its original floor range without slice numbers',async()=>{
@@ -299,7 +301,7 @@ test('open a slice by its text and redo its original floor range without slice n
  const d=find(dialog,e=>e.className==='mm-slice')
  assert.ok(find(d,e=>e.textContent==='松烟渡江'))
  assert.equal(find(d,e=>e.textContent?.includes('E_historical')),undefined)
- d.open=true;d.ontoggle()
+ await find(d,e=>e.textContent==='预览').onclick()
  await find(d,e=>e.textContent==='重做小总结 · 第 8–15 楼').onclick()
  const request=requests.find(r=>r.action==='start')
  assert.equal(request.redo,true)
@@ -400,14 +402,14 @@ test('native hide keeps N covered floors, respects manual hiding, restores only 
  c.chat[4].extra={type:'comment'}
  c.saveChat=async()=>{}
  await env.reconcileHide(chat)
- assert.deepEqual([...env.ownedFloors()],[0,1,2,4,5,9,10,11,12,13,14,15])
+ assert.deepEqual([...env.ownedFloors()],[0,1,2,4,5,6,7,8,9,10,11,12,13,14,15])
  c.chatMetadata.memoirKeep=0
  await env.reconcileHide(chat)
  assert.equal(env.ownedFloors().at(-1),20)
  assert.ok(!c.chat[21].is_system)
  c.saveChat=async()=>{throw Error('disk full')}
  await assert.rejects(env.reconcileHide(chat,'restore'),/disk full/)
- assert.equal(env.ownedFloors().length,17)
+ assert.equal(env.ownedFloors().length,20)
  c.saveChat=async()=>{}
  await env.reconcileHide(chat,'restore')
  assert.equal(env.ownedFloors().length,0)
@@ -543,4 +545,46 @@ test('hidden users stay out of both task requests and recall, preserving physica
  await intercept(c.chat,0,null,'normal')
  assert.deepEqual(requests.findLast(b=>b.action==='cleanQuery').messages.map(m=>m.floor),[0])
  assert.deepEqual([...env.vectorDocuments({tags:[['人物','甲','主要'],['事件','渡江']],content:'渡江。'},'文档 ')],['文档 人物 甲 主要\n事件 渡江','文档 渡江。'])
+})
+
+test('tool response handling across split UTF-8 frames, ST wrappers and incomplete replies',async()=>{
+ const {env}=fixture()
+ const output='<Operations>INSERT|时空>地点|北城</Operations>'
+ const name='submit_story_output',args=JSON.stringify({response:output})
+ const frames=[args.slice(0,7),args.slice(7)].map((part,i)=>'data: '+JSON.stringify({choices:[{delta:{tool_calls:[{index:0,function:{name:i?undefined:name,arguments:part}}]}}]})+'\r\n\r\n').join('')
+ const sse=body=>new Response(new ReadableStream({start(c){for(const byte of new TextEncoder().encode(body))c.enqueue(Uint8Array.of(byte));c.close()}}),{headers:{'Content-Type':'text/event-stream'}})
+ await assert.rejects(env.decodeReply(sse(frames)),/截断/)
+ assert.equal((await env.decodeReply(sse(frames+'data: [DONE]\n\n'))).output,output)
+ for(const extra of [{content:[{type:'tool_use',name,input:{response:output}}]},{responseContent:{parts:[{functionCall:{name,args:{response:output}}}]}}]){
+  assert.equal((await env.decodeReply({choices:[{message:{content:''}}],...extra})).output,output)
+ }
+ await assert.rejects(env.decodeReply({choices:[{message:{content:'partial'},finish_reason:'length'}]}),/截断/)
+ await assert.rejects(env.decodeReply({choices:[{message:{tool_calls:[{function:{name:'other',arguments:args}}]}}]}),/工具/)
+})
+test('native generation goes through page fetch, a quiet task preserves both story macros',async()=>{
+ const {env,intercept,macros}=fixture()
+ await intercept([],0,null,'normal')
+ await intercept([],0,null,'quiet')
+ assert.equal(macros.memory_table(),'表格')
+ assert.equal(macros.memory_recall(),'事件')
+ let n=0
+ env.fetch=async(url,opt)=>{
+  assert.match(url,/\/api\/backends\/chat-completions\/generate$/)
+  assert.equal(opt.headers.get('X-Memoir-Request'),'test')
+  if(!n++)return new Response('',{status:503})
+  return Response.json({choices:[{message:{content:'OK'}}]})
+ }
+ const out=await env.generateReply({native:{args:{messages:[]},ticket:'test',retries:1,retryDelay:0}})
+ assert.equal(out.attempt,2)
+ assert.equal(out.output,'OK')
+})
+test('native confirmation honors cancellation and escapes titles; duplicate taps do not run twice',async()=>{
+ const {env,c}=fixture()
+ c.Popup.show.confirm=async(_,text)=>{assert.equal(text,'&lt;title&gt;');return 0}
+ assert.equal(await env.ask('<title>'),false)
+ let count=0
+ const b=env.button('保存',async()=>{count++;await Promise.resolve()})
+ await Promise.all([b.onclick(),b.onclick()])
+ assert.equal(count,1)
+ assert.equal(b.disabled,false)
 })

@@ -206,3 +206,15 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-panel .mm-macros button{color:var(--accent);min-height:34px;font-size:.88em;padding:6px 10px}
 #st-memoir-panel .mm-msg-tools{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:12px;border-top:1px solid var(--hair);padding-top:12px}
 #st-memoir-panel .mm-msg-tools button{padding:6px 0}
+#st-memoir-panel .mm-slice{border-bottom:1px solid var(--hair);padding:8px 0}
+#st-memoir-panel .mm-piece{padding:10px 0;overflow-wrap:anywhere}
+#st-memoir-panel .mm-piece.child{margin-left:10px;padding-left:12px;border-left:2px solid var(--hair)}
+#st-memoir-panel .mm-piece-line{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:10px}
+#st-memoir-panel .mm-piece-line p{margin:5px 0;color:var(--ink);font-size:.95em}
+#st-memoir-panel .mm-piece-line small{color:var(--accent)}
+#st-memoir-panel .mm-piece-actions{display:flex;gap:5px;flex-wrap:wrap}
+#st-memoir-panel .mm-piece-actions button{padding:7px 11px;min-height:38px;white-space:nowrap}
+#st-memoir-panel .mm-piece-actions button[aria-expanded=true]{background:var(--ink);color:var(--paper)}
+#st-memoir-panel button[aria-busy=true]{cursor:progress;opacity:.58}
+#st-memoir-panel .mm-feedback{position:absolute;z-index:20;pointer-events:none;bottom:calc(18px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);border-radius:14px;background:var(--ink);color:var(--paper);padding:9px 16px;width:max-content;max-width:88%;overflow-wrap:anywhere;font-size:.9em}
+@media(max-width:590px){#st-memoir-panel .mm-piece-actions{flex-direction:column}}
