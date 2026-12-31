@@ -37,8 +37,8 @@ function fixture(){
    const b=JSON.parse(opts.body)
    requests.push(b)
    const payload={
-    config:{ver:file.version,config:{assign:{},delay:{table:0,small:0,large:0},period:{table:10,small:20,large:100}}},
-    sync:{revision:0,plan:{small:{},large:{},table:{}},until:{small:20,table:10,large:0},counts:[1,1,0],fork:null,len:27},
+    config:{ver:file.version,config:{assign:{},delay:{table:0,small:0},period:{table:10,small:20}}},
+    sync:{revision:0,plan:{small:{},table:{}},until:{small:20,table:10},counts:[1,1,0],fork:null,len:27},
     recall:{yaml:'事件',table:'表格',until:{small:20}},
     demo:{chosen:[],channels:[],yaml:''},
     rules:{global:[],local:[],rulesVersion:'a'},
@@ -189,7 +189,7 @@ test('87 floors with 80 summarized keeps 76–80 plus all seven unsummarized mes
  let small=80
  env.fetch=async(url,opts)=>{
   const res=await fetch(url,opts)
-  if(JSON.parse(opts.body).action==='recall')res.json=()=>({until:{small,table:87,large:0}})
+  if(JSON.parse(opts.body).action==='recall')res.json=()=>({until:{small,table:87}})
   return res
  }
  for(const [n,start] of [[80,76],[4,1],[0,1],[88,1],[87,83]]){
@@ -211,7 +211,7 @@ test('message events start only due batches, never send delayed floors or repeat
   const b=JSON.parse(opts.body)
   let out
   if(b.action==='sync'){
-   out={revision:0,len:b.hashes.length,until:{small:progress},plan:{small:{end:20,ready:!progress&&b.hashes.length>=22},table:{},large:{}}}
+   out={revision:0,len:b.hashes.length,until:{small:progress},plan:{small:{end:20,ready:!progress&&b.hashes.length>=22},table:{}}}
   }else if(b.action==='start'){
    starts.push(b)
    progress=b.end
@@ -269,4 +269,37 @@ test('skip markers never hide unsummarized gaps before a later successful summar
   await intercept(copy)
   assert.deepEqual(copy,c.chat.slice(8,16).concat(c.chat.slice(start)))
  }
+})
+test('open a slice by its text and redo its original floor range without slice numbers',async()=>{
+ const {env,host,body,requests}=fixture()
+ const send=env.fetch
+ env.confirm=()=>true
+ env.fetch=async(u,o)=>{
+  const res=await send(u,o)
+  const action=JSON.parse(o.body).action
+  if(action==='data')res.json=()=>({
+   table:{剧情追踪:{}},dictionary:[],revision:0,
+   batches:[{start:8,end:15,events:['E_historical']}],
+   rows:[{id:'E_historical',tags:[['地点','渡口']],content:'松烟渡江',floors:[10,11]}]
+  })
+  if(action==='start')res.json=()=>({id:'job'})
+  if(action==='logs')res.json=()=>[]
+  return res
+ }
+ function find(el,match){
+  if(match(el))return el
+  for(const child of el.children||[]){const result=find(child,match);if(result)return result}
+ }
+ await host.children[0].onclick()
+ const dialog=body.children[0]
+ await find(dialog,e=>e.textContent==='记忆库').onclick()
+ const d=find(dialog,e=>e.className==='mm-slice')
+ assert.ok(find(d,e=>e.textContent==='松烟渡江'))
+ assert.equal(find(d,e=>e.textContent?.includes('E_historical')),undefined)
+ d.open=true;d.ontoggle()
+ await find(d,e=>e.textContent==='重做小总结 · 第 8–15 楼').onclick()
+ const request=requests.find(r=>r.action==='start')
+ assert.equal(request.redo,true)
+ assert.equal(request.scheduled,false)
+ assert.deepEqual(request.messages.map(m=>m.floor),[8,9,10,11,12,13,14,15])
 })

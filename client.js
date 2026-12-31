@@ -1,7 +1,7 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.5',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const names={table:'增量填表',small:'事件与细节',large:'大总结 · 故事线（可选）',embedding:'向量化'}
-const defaults={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
+const VERSION='0.1.0-alpha.6',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
+const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
 let cache={},timer,view='overview',generation=0,pageId=0
 const messages=()=>ctx().chat.filter(m=>!m.is_system&&typeof m.mes==='string'&&m.mes.trim())
@@ -50,16 +50,17 @@ async function viaST(chat,job){
   await rpc('repair',{chat,id:job.id,text,fromProvider:true})
  }catch(e){await rpc('fail',{chat,id:job.id}).catch(()=>{});notify(e)}
 }
-async function start(state,kind,end,scheduled=false){
+async function start(state,kind,end,scheduled=false,redoStart=null){
  const {chat,revision,scope}=state
  if(!same(chat))throw Error('聊天已切换')
- const lo=Math.max(1,state.until[kind]+1-(kind==='table'?5:0))
- const slice=kind==='large'?[]:messages().slice(lo-1,end).map((m,i)=>({floor:lo+i,name:m.name,text:m.mes,speaker:m.is_user?'user':'ai'}))
- const r=await rpc('start',{chat,scope,kind,revision,start:state.until[kind]+1,end,scheduled,messages:slice})
+ const first=redoStart??state.until[kind]+1
+ const lo=Math.max(1,first-(kind==='table'?5:0))
+ const slice=messages().slice(lo-1,end).map((m,i)=>({floor:lo+i,name:m.name,text:m.mes,speaker:m.is_user?'user':'ai'}))
+ const r=await rpc('start',{chat,scope,kind,revision,start:first,end,scheduled,...(redoStart==null?{}:{redo:true}),messages:slice})
  if(r.prompt)void viaST(chat,r)
  return r.id
 }
-const kinds=['table','small','large']
+const kinds=['table','small']
 let entryTimer,entryEpoch=0,checking=false,question=null,deferred=null
 function delayAuto(){
  return checking||!!question||(deferred&&same(deferred.chat)&&messages().length<=deferred.len)
@@ -84,7 +85,7 @@ function enterChat(){
   finally{if(epoch===entryEpoch)checking=false}
  },550)
 }
-const jobNames={table:'记忆表格',small:'小总结',large:'大总结'}
+const jobNames={table:'记忆表格',small:'小总结'}
 function askRun(s,config,onEntry=false){
  if(!same(s.chat)||question||active.has(s.chat))return
  const items=kinds.filter(k=>config.assign[k])
@@ -336,7 +337,6 @@ const art={
  flask:'M9 3h6M10 3v7l-6 9q-.5 2 2 2h12q2.5 0 2-2l-6-9V3M7 15q2-2 5 0t5 0',
  table:'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1zM3 9h18M3 14.5h18M9 9v11',
  small:'M16 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6v6h6M8 13h8M8 17h5',
- large:'M7 7a2 2 0 1 0-4 0 2 2 0 0 0 4 0ZM21 17a2 2 0 1 0-4 0 2 2 0 0 0 4 0ZM7 7h9.5a2.5 2.5 0 0 1 0 5h-9a2.5 2.5 0 0 0 0 5H17',
  embedding:'M12 2 2 8l10 6 10-6-10-6ZM2 12l10 6 10-6M2 16l10 6 10-6',
  arrow:'m9 6 6 6-6 6'
 }
@@ -392,7 +392,7 @@ function progressEditor(task,s){
  },true)
  function reset(){
   target.value=s.until[kind.value]
-  target.max=kind.value==='large'?s.until.small:s.len
+  target.max=s.len
   note.textContent=''
  }
  kind.onchange=reset
@@ -409,7 +409,7 @@ function progressEditor(task,s){
  row(editor,...buttons)
 }
 function scheduleEditor(task,config,s,titles){
- const editor=fold(task,'周期与顺延','全局设置。顺延只推迟触发，不扩大本批范围。大总结还要等小总结覆盖对应楼层。')
+ const editor=fold(task,'周期与顺延','全局设置。顺延只推迟触发，不扩大本批范围。剧情追踪随填表一起更新。')
  const fields={}
  for(const k of kinds){
   const box=make('div','mm-cycle')
@@ -453,7 +453,7 @@ function overview(s,m,config,ver){
  const cover=card(main,'当前聊天　·　'+s.len+' 楼')
  cover.className='mm-cover'
  const counts=make('div','counts')
- s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','故事线'][i]);b.prepend(make('b','',v));counts.append(b)})
+ s.counts.forEach((v,i)=>{const b=make('span','',['事件','细节','追踪中'][i]);b.prepend(make('b','',v));counts.append(b)})
  cover.append(counts)
  const grid=make('div','mm-grid')
  main.append(grid)
@@ -529,7 +529,7 @@ function overview(s,m,config,ver){
   globalThis.toastr?.success('已保存关键词规则','拾忆')
  }))
  const task=card(grid,'记忆任务')
- const titles={table:'记忆表格',small:'小总结',large:'大总结',embedding:'向量索引'}
+ const titles={table:'记忆表格',small:'小总结',embedding:'向量索引'}
  scheduleEditor(task,config,s,titles)
  progressEditor(task,s)
  const now=button(active.has(chat)?'处理中…':'立即总结',async()=>{
@@ -550,14 +550,14 @@ function overview(s,m,config,ver){
   if(!vec){
    info='每 '+config.period[k]+' 楼 · 顺延 '+config.delay[k]+' 楼'
    if(assigned){
-    const when=plan.blocked?'小总结有缺口':plan.ready?'已到期':s.len<plan.trigger?'第 '+plan.trigger+' 楼触发':'等待小总结'
+    const when=plan.ready?'已到期':'第 '+plan.trigger+' 楼触发'
     info+='\n下批 '+plan.start+'–'+plan.end+' 楼 · '+when
    }
   }
   desc.append(make('b','',titles[k]))
   if(!vec){
    const label=s.until[k]?'进度至第 '+s.until[k]+' 楼':'尚未处理'
-   desc.append(make('small','mm-progress',label+(k==='large'&&!assigned?' · 可选，已停用':'')))
+   desc.append(make('small','mm-progress',label))
   }
   desc.append(make('small','',info))
   const btn=button(!assigned?'配置':vec?'补建':ready?(plan.ready?'执行':'提前'):'等待',async()=>{
@@ -577,7 +577,7 @@ function overview(s,m,config,ver){
  main.append(make('div','mm-version','前端 '+VERSION+'　·　后端 '+ver))
 }
 
-async function show(which=view){
+async function show(which=view,selectedJob){
  clearTimeout(timer)
  const epoch=++pageId
  view=which
@@ -613,7 +613,7 @@ async function show(which=view){
   const s=await sync(),chat=s.chat,m=ctx().chatMetadata
   if(epoch!==pageId)return
   if(which==='overview')overview(s,m,config,ver)
-  else if(which==='logs')await logs(chat,epoch)
+  else if(which==='logs')await logs(chat,epoch,selectedJob)
   else if(which==='library')await library(chat,s,epoch)
   else if(which==='record')await record(chat,config,epoch)
  }catch(e){if(epoch===pageId)main.replaceChildren(make('p','warn',e.message),button('重试',()=>show()))}
@@ -683,7 +683,7 @@ function settings(c,admin){
  const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
- const overrides=input(more,'任务覆盖 · table / small / large',fmt(c.overrides||{}),'area')
+ const overrides=input(more,'任务覆盖 · table / small',fmt(c.overrides||{}),'area')
  const options=input(more,'评分参数 · budget 为总字符上限，0 不限',fmt({min:42,detail:46,sim:.35,limit:25,budget:0,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
   const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:parseJSON(overrides.value),options:parseJSON(options.value)}
@@ -696,17 +696,117 @@ function settings(c,admin){
  },true)
  save.classList.add('save');main.append(save)
 }
+function rangeLabel(start,end){
+ return '第 '+start+(start===end?'':'–'+end)+' 楼'
+}
+function sourceLabel(r){
+ const spans=[]
+ for(const n of r.floors){
+  if(spans.length&&spans.at(-1)[1]+1===n)spans.at(-1)[1]=n
+  else spans.push([n,n])
+ }
+ return spans.map(([a,b])=>rangeLabel(a,b)).join('、')
+}
+async function idleChat(chat){
+ if(!same(chat)||active.has(chat)||ctx().isGenerating?.())throw Error('请在当前聊天空闲时操作')
+ const s=await sync()
+ if(s.chat!==chat)throw Error('聊天已切换')
+ return s
+}
+async function finishLibrary(chat){
+ if(!same(chat))return
+ generation++;cache={}
+ await show('library')
+}
+function sliceLibrary(data,chat){
+ const box=card(main,'记忆切片','展开事件可编辑正文、细节或重做所属的小总结。')
+ const rows=new Map(data.rows.map(r=>[r.id,r]))
+ const parts=new Map(),ranges=new Map()
+ for(const b of data.batches)for(const id of b.events)ranges.set(id,b)
+ for(const d of data.rows)if(d.parent){
+  if(!parts.has(d.parent))parts.set(d.parent,[])
+  parts.get(d.parent).push(d)
+ }
+ const events=data.rows.filter(r=>!r.parent).reverse()
+ const undo=data.undoRedo
+ if(undo)box.append(button('撤销重做 · '+rangeLabel(undo.start,undo.end),async()=>{
+  if(!confirm('恢复这次重做前的事件、细节和引用？'))return
+  await idleChat(chat)
+  await rpc('undoRedo',{chat,id:undo.id,revision:data.revision})
+  await finishLibrary(chat)
+ }))
+ if(!events.length){box.append(make('p','','完成小总结后，事件会按来源楼层显示在这里。'));return}
+ const q=input(box,'查找正文、标签或楼层')
+ const list=make('div');box.append(list)
+ function edit(d,r){
+  const panel=fold(d,r.parent?'编辑细节':'编辑事件')
+  panel.ontoggle=()=>{
+   if(!panel.open||panel.dataset.ready)return
+   panel.dataset.ready='1'
+   const body=input(panel,'正文',r.content,'area'),tags=input(panel,'标签 · JSON',fmt(r.tags),'area')
+   panel.append(button('保存这条记忆',async()=>{
+    await rpc('edit',{chat,revision:data.revision,id:r.id,content:body.value,tags:parseJSON(tags.value),previous:r})
+    await finishLibrary(chat)
+   }))
+  }
+ }
+ function render(limit=40){
+  list.replaceChildren()
+  const query=q.value.trim()
+  const match=events.filter(r=>!query||r.floors.includes(Number(query))||[r,...parts.get(r.id)||[]].some(v=>v.content.includes(query)||v.tags.flat().join(' ').includes(query)))
+  list.append(make('p','',match.length+' 个事件'))
+  for(const r of match.slice(0,limit)){
+   const d=make('details','mm-slice')
+   const title=make('summary'),lead=make('span')
+   const details=parts.get(r.id)||[]
+   lead.append(make('small','',sourceLabel(r)+'　·　'+details.length+' 条细节'),make('span','',r.content.slice(0,80)+(r.content.length>80?'…':'')))
+   title.append(lead);d.append(title)
+   d.ontoggle=()=>{
+    if(!d.open||d.dataset.ready)return
+    d.dataset.ready='1'
+    const b=ranges.get(r.id),label=rangeLabel(b.start,b.end)
+    const redo=button('重做小总结 · '+label,async()=>{
+     if(!confirm('将'+label+'的原文按当前正则清洗后发给小总结模型，可能产生费用。会重新生成这段的全部 '+b.events.length+' 个事件，预览确认后才替换。其他楼层和表格保持原样。'))return
+     const current=await idleChat(chat)
+     if(current.revision!==data.revision)throw Error('记忆已变化，请重新打开')
+     const id=await start(current,'small',b.end,false,b.start)
+     if(same(chat))await show('logs',id)
+    })
+    row(d,redo)
+    d.append(make('p','mm-text',r.content),make('p','',r.tags.map(t=>t.slice(1).join(' · ')).join('　')))
+    for(const [id,why] of r.related||[])if(rows.has(id))d.append(make('p','',why+' · '+rows.get(id).content))
+    edit(d,r)
+    for(const part of details){
+     d.append(make('p','mm-text',part.content))
+     edit(d,part)
+    }
+   }
+   list.append(d)
+  }
+  if(match.length>limit)list.append(button('继续显示',()=>render(limit+40)))
+ }
+ render();q.oninput=()=>render()
+}
 async function library(chat,s,epoch){
  const data=await rpc('data',{chat})
  if(epoch!==pageId)return
- const editor=card(main,'常驻表格 · 人物档案','按人物姓名分组。可自由增删层级。修改后保存，模型更新时会跳过锁定路径。')
- const area=input(editor,'编辑 JSON · 注入自动转 YAML',fmt(data.table),'area')
+ const editor=card(main,'常驻表格','剧情追踪随填表更新，只保留重要进展和未决事项。可编辑各层级，锁定路径可防止模型改写。')
+ const plots=Object.entries(data.table.剧情追踪||{})
+ const track=fold(editor,'剧情追踪 · '+plots.length+' 条',plots.length?'':'暂时没有进行中的剧情。')
+ for(const [title,plot] of plots)track.append(make('b','',title),make('p','',typeof plot==='string'?plot:fmt(plot)))
+ if(data.legacyStories?.length){
+  const old=fold(editor,'旧版故事线存档','仅供查阅和导出。要继续追踪，可把仍有效的进展写进表格。')
+  for(const r of data.legacyStories)old.append(make('b','',r.title),make('p','',[r.content,r.pending].filter(Boolean).join('\n')))
+ }
+ const panel=fold(editor,'编辑表格与导出')
+ const area=input(panel,'编辑 JSON · 注入自动转 YAML',fmt(data.table),'area')
  area.rows=12
- row(editor,button('保存表格',async()=>{
-  await rpc('table',{chat,value:parseJSON(area.value),previous:data.table,revision:s.revision})
-  await show()
+ row(panel,button('保存表格',async()=>{
+  await rpc('table',{chat,value:parseJSON(area.value),previous:data.table,revision:data.revision})
+  await finishLibrary(chat)
  },true),button('导出本聊天数据',()=>download(data,'Memoir')))
- if(data.archived)editor.append(button('导出最近一次因改楼失效的批次',async()=>download(await rpc('archive',{chat}),'Memoir-Archive')))
+ if(data.archived)panel.append(button('导出最近一次因改楼失效的批次',async()=>download(await rpc('archive',{chat}),'Memoir-Archive')))
+ sliceLibrary(data,chat)
  const words=card(main,'本聊天词典','每行一条。示例 ALIAS|船长|老张 或 SYNONYM|身体状态|受伤|挂彩,负伤。')
  const dict=input(words,'本地规则',data.localDict,'area')
  words.append(button('保存聊天词典',async()=>{
@@ -714,29 +814,45 @@ async function library(chat,s,epoch){
   await show()
  }))
  if(data.dictionary.length)words.append(make('pre','',data.dictionary.join('\n')))
- const library=card(main,'事件、细节与故事线','编辑后只更新当前切片，已生成的其他摘要与故事线需另行核对。')
- const q=input(library,'按 ID、标签或正文查找')
- const list=make('div');library.append(list)
- function render(){
-  list.replaceChildren()
-  const match=data.rows.filter(r=>JSON.stringify(r).includes(q.value)).reverse()
-  list.append(make('p','',match.length+' 条匹配，最多展示 100 条'))
-  for(const r of match.slice(0,100)){
-   const d=make('details')
-   d.append(make('summary','',r.id+'　'+r.content.slice(0,55)),make('pre','',fmt(r)))
-   d.ontoggle=()=>{
-    if(!d.open||d.dataset.editor)return
-    d.dataset.editor='1'
-    const body=input(d,'正文',r.content,'area'),tags=input(d,'标签 · JSON',fmt(r.tags),'area')
-    d.append(button('保存这条记忆',async()=>{
-     await rpc('edit',{chat,revision:s.revision,id:r.id,content:body.value,tags:parseJSON(tags.value),previous:r})
-     await show()
-    }))
-   }
-   list.append(d)
+}
+function reviewRedo(parent,chat,j){
+ const {before,after,targets}=j.review
+ const panel=card(parent,'核对重做结果 · '+rangeLabel(j.start,j.end),'旧切片仍在使用。替换只更新这段小总结和选定的引用，进度、后续正文与表格不变。')
+ const describe=r=>sourceLabel(r)+' · '+r.content
+ const events=after.filter(r=>!r.parent)
+ const options=[['','请选择'],...events.map(r=>[r.id,describe(r)]),['drop','解除这条关联']]
+ const links={}
+ for(const [title,rows] of [['新切片',after],['原切片',before]]){
+  const group=fold(panel,title+' · '+rows.filter(r=>!r.parent).length+' 个事件')
+  group.open=rows===after
+  for(const r of rows){
+   group.append(make('p',r.parent?'':'mm-text',r.parent?'细节 · '+r.content:describe(r)))
+   group.append(make('small','',r.tags.map(t=>t.join(' · ')).join('　')))
   }
  }
- render();q.oninput=render
+ for(const [id,refs] of Object.entries(targets)){
+  panel.append(make('p','','原事件「'+before.find(r=>r.id===id).content+'」仍被引用。'))
+  for(const r of refs)panel.append(make('p','',r.why+' · '+r.content))
+  links[id]=input(panel,'将以上引用指向','', 'select',options)
+ }
+ const note=make('p')
+ panel.append(note)
+ row(panel,button('放弃重做',async()=>{
+  if(!same(chat)||!confirm('放弃本次预览，继续使用原记忆？'))return
+  await rpc('discardRedo',{chat,id:j.id})
+  await show('library')
+ }),button('确认替换',async()=>{
+  try{
+   const choices={}
+   for(const [id,el] of Object.entries(links)){
+    if(!el.value)throw Error('请先选择引用去向')
+    choices[id]=el.value==='drop'?null:el.value
+   }
+   await idleChat(chat)
+   await rpc('applyRedo',{chat,id:j.id,revision:j.revision,links:choices})
+   await finishLibrary(chat)
+  }catch(e){note.textContent=e.message}
+ },true))
 }
 async function record(chat,c,epoch){
  const original=await rpc('record',{chat})
@@ -748,7 +864,7 @@ async function record(chat,c,epoch){
  function paint(r,trial){
   output.replaceChildren()
   if(trial){
-   const diff=(a,b)=>a.chosen.filter(x=>!b.chosen.some(y=>x.id===y.id)).map(x=>x.id).join('、')||'无'
+   const diff=(a,b)=>a.chosen.filter(x=>!b.chosen.some(y=>x.id===y.id)).map(x=>sourceLabel(x.item)+' '+x.item.content.slice(0,30)).join('、')||'无'
    card(output,'试算差异','新增 '+diff(r,original)+' · 移除 '+diff(original,r))
   }
   const n=r.chosen.reduce((sum,e)=>sum+e.details.length,0)
@@ -757,23 +873,26 @@ async function record(chat,c,epoch){
   const score=card(output,'入选理由与落选记录','raw 中的数值为各路原始分和名次。direct / graph / prf 分别对应直接、扩散和反馈分。')
   for(const item of [...r.chosen,...r.skipped]){
    const d=make('details')
-   d.append(make('summary','',(item.out?'入选 ':'落选 ')+item.id+' · '+(item.final??item.score).toFixed(1)+'　'+item.item.content.slice(0,35)),make('pre','',fmt(item)));score.append(d)
+   d.append(make('summary','',(item.out?'入选 ':'落选 ')+sourceLabel(item.item)+' · '+(item.final??item.score).toFixed(1)+'　'+item.item.content.slice(0,35)),make('pre','',fmt(item)));score.append(d)
   }
   const d=make('details');d.append(make('summary','','输入、反馈与四路候选'),make('pre','',fmt({query:r.query,expanded:r.expanded,channels:r.channels,table:r.table})));score.append(d)
  }
  row(box,button('重新试算',async()=>paint(await rpc('trial',{chat,opts:parseJSON(opt.value)}),true),true),button('真实结果',()=>paint(original,false)),button('导出记录',()=>download(original,'Memoir-Recall')))
  paint(original,false)
 }
-async function logs(chat,epoch){
+async function logs(chat,epoch,selectedJob){
+ const jobTitle=j=>(j.redo?'重做小总结':names[j.kind]||'历史任务')+' · '+rangeLabel(j.start,j.end)
+ const status=j=>({review:'待确认',done:'已完成',running:'生成中',browser:'酒馆生成中',failed:'失败',interrupted:'已中断',discarded:'已放弃',undone:'已撤销'}[j.status]||j.status)
+ const labels=new Map()
  const arr=await rpc('logs',{chat})
  if(epoch!==pageId)return
  if(!arr.length){card(main,'暂无日志','到概览选择下一批任务，或开启自动维护。');return}
  const body=card(main,'任务日志','按聊天保存最近 25 次任务。日志含本批原文，请勿公开分享。')
  body.append(button('清除已结束日志',async()=>{
-  if(!confirm('删除本聊天已结束的任务日志？已入库记忆不受影响。'))return
+  if(!confirm('删除本聊天已结束的任务日志？待确认的重做预览也会清除，已入库记忆不受影响。'))return
   await rpc('clearLogs',{chat});await show()
  }))
- const details=make('div');main.append(details)
+ const details=make('div');main.prepend(details)
  let selected
  async function pick(id){
   selected=id;clearTimeout(timer)
@@ -781,20 +900,25 @@ async function logs(chat,epoch){
   if(epoch!==pageId||selected!==id)return
   const pending=['running','browser'].includes(j.status)
   details.replaceChildren()
-  const detail=card(details,names[j.kind]+' · '+j.start+'–'+j.end+' 楼',j.error||j.status)
+  if(labels.has(id))labels.get(id).textContent=jobTitle(j)+' · '+status(j)
+  if(j.status==='review')reviewRedo(details,chat,j)
+  const detail=card(details,jobTitle(j),j.error||status(j))
   detail.append(make('pre','',fmt({model:j.model,firstMs:j.first,totalMs:j.ms,usage:j.usage,preview:j.preview})))
   if(j.outputRules?.length)detail.append(make('p','','模型返回规则在收齐后执行。流式预览为原始内容，手动修复直接解析，不重复处理。'))
   if(j.originalOutput!=null){
    const raw=make('details');raw.append(make('summary','','清洗前的模型返回'),make('pre','',j.originalOutput));detail.append(raw)
   }
-  const edit=input(detail,'模型返回',j.output,'area');edit.readOnly=pending||j.status==='done'
+  const edit=input(detail,'模型返回',j.output,'area');edit.readOnly=!kinds.includes(j.kind)||!['failed','interrupted'].includes(j.status)
   const req=make('details');req.append(make('summary','','完整提示词'),make('pre','',j.prompt));detail.append(req)
-  if(!edit.readOnly)detail.append(button('重新解析并提交',async()=>{await rpc('repair',{chat,id,text:edit.value});await show()},true))
+  if(!edit.readOnly)detail.append(button('重新解析并提交',async()=>{await rpc('repair',{chat,id,text:edit.value});await show('logs',id)},true))
   detail.append(button('导出日志',()=>download(j,'Memoir-Log')))
   if(pending)timer=setTimeout(()=>pick(id).catch(notify),650)
  }
- for(const j of arr)body.append(button(names[j.kind]+' · '+j.start+'–'+j.end+' 楼 · '+j.status,()=>pick(j.id)))
- await pick(arr[0].id)
+ for(const j of arr){
+  const btn=button(jobTitle(j)+' · '+status(j),async()=>{await pick(j.id);main.scrollTop=0})
+  labels.set(j.id,btn);body.append(btn)
+ }
+ await pick(selectedJob||arr.find(j=>j.status==='review')?.id||arr[0].id)
 }
 function install(){
  const c=ctx()
@@ -853,7 +977,7 @@ async function rulesPanel(epoch){
  try{scope=identity().scope}catch{}
  const draft=await rpc('rules',{scope})
  if(epoch!==pageId)return
- const stages=[['table','填表'],['small','小总结'],['large','大总结'],['query','召回查询'],['output','模型返回']]
+ const stages=[['table','填表'],['small','小总结'],['query','召回查询'],['output','模型返回']]
  const sources=[['ai','AI 消息'],['user','用户消息']]
  draft.presets??=[]
  draft.bindings??={}
@@ -946,7 +1070,7 @@ async function rulesPanel(epoch){
  async function test(){
   const id=++seq
   clearTimeout(delay)
-  speaker.disabled=['large','output'].includes(stage.value)
+  speaker.disabled=stage.value==='output'
   try{
    const picked=draft.localBindings[stage.value]||draft.bindings[stage.value]||'legacy'
    const use=preview.value==='edited'?(activePreset()?group.value:'legacy'):picked

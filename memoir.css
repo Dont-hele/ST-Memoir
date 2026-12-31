@@ -146,3 +146,8 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-panel .mm-description .mm-progress{font-size:.92em;color:var(--accent);font-weight:500}
 #st-memoir-panel .mm-fold+.mm-fold{border-top:1px solid var(--hair)}
 #st-memoir-panel .mm-fold .row{margin-bottom:14px}
+#st-memoir-panel .mm-slice summary small{display:block;color:var(--accent);margin-bottom:5px;font-size:.88em}
+#st-memoir-panel .mm-slice[open]{padding-bottom:10px;border-bottom:1px solid var(--hair)}
+#st-memoir-panel .mm-slice .row button{color:var(--accent);font-weight:500}
+#st-memoir-panel p.mm-text{color:var(--ink);font-size:.97em;margin-top:12px}
+#st-memoir-panel .mm-fold small{overflow-wrap:anywhere;color:var(--dim)}
