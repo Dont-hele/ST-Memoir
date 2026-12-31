@@ -143,3 +143,6 @@ body:has(dialog.memoir[open]){overflow:hidden}
 #st-memoir-ask .mm-actions{display:flex;gap:10px;margin-top:18px}
 #st-memoir-ask button{flex:1;min-height:44px;margin:0;padding:8px;border:0;border-radius:12px;background:color-mix(in srgb,currentColor 8%,transparent);font:inherit;cursor:pointer;color:inherit;text-shadow:none}
 #st-memoir-ask button.strong{background:var(--SmartThemeBodyColor,#26372f);color:var(--SmartThemeBlurTintColor,#fff)}
+#st-memoir-panel .mm-description .mm-progress{font-size:.92em;color:var(--accent);font-weight:500}
+#st-memoir-panel .mm-fold+.mm-fold{border-top:1px solid var(--hair)}
+#st-memoir-panel .mm-fold .row{margin-bottom:14px}

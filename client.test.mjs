@@ -255,3 +255,18 @@ test('retaining zero hides all covered text only; per-chat retention and hiding 
  await intercept(copy)
  assert.deepEqual(copy,c.chat)
 })
+test('skip markers never hide unsummarized gaps before a later successful summary',async()=>{
+ const {env,c,intercept}=fixture()
+ const fetch=env.fetch
+ env.fetch=async(url,opts)=>{
+  const res=await fetch(url,opts)
+  if(JSON.parse(opts.body).action==='recall')res.json=()=>({until:{small:24},covered:[[1,8],[17,24]]})
+  return res
+ }
+ for(const [keep,start] of [[0,24],[5,19],[8,16]]){
+  c.chatMetadata.memoirKeep=keep
+  const copy=structuredClone(c.chat)
+  await intercept(copy)
+  assert.deepEqual(copy,c.chat.slice(8,16).concat(c.chat.slice(start)))
+ }
+})

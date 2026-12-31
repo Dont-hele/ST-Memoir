@@ -1,6 +1,6 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.4',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const names={table:'增量填表',small:'事件与细节',large:'故事线',embedding:'向量化'}
+const VERSION='0.1.0-alpha.5',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const names={table:'增量填表',small:'事件与细节',large:'大总结 · 故事线（可选）',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20],T:[20,15,50,15]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
 let cache={},timer,view='overview',generation=0,pageId=0
@@ -197,8 +197,24 @@ async function maintain(manual=false,sent=false){
 function keepCount(m){
  return Number.isSafeInteger(m.memoirKeep)&&m.memoirKeep>=0?m.memoirKeep:5
 }
-function hiddenCount(summarized,length,keep){
- return Number.isInteger(summarized)&&summarized<=length?Math.max(0,summarized-keep):0
+function retained(state,length,keep){
+ const cursor=state.until.small
+ const covered=state.covered??(cursor?[[1,cursor]]:[])
+ const hide=[],bridge=[],missing=[]
+ let next=1
+ for(const [lo,hi] of covered){
+  if(!Number.isInteger(lo)||!Number.isInteger(hi)||lo<next||lo>hi||hi>length||hi>cursor)return {hide:[],bridge:[],missing:[[1,length]]}
+  if(lo>next)missing.push([next,lo-1])
+  next=hi+1
+ }
+ if(next<=length)missing.push([next,length])
+ for(const [lo,hi] of [...covered].reverse()){
+  const n=Math.min(keep,hi-lo+1)
+  if(n)bridge.unshift([hi-n+1,hi])
+  if(hi-n>=lo)hide.push([lo,hi-n])
+  keep-=n
+ }
+ return {hide,bridge,missing}
 }
 async function extract(pattern,query){
  if(!pattern)return ''
@@ -226,10 +242,11 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
   cache={chat:s.chat,...r}
   if(r.warning)globalThis.toastr?.warning(r.warning,'拾忆')
   if(c.chatMetadata.memoirHide&&core!==c.chat&&r.until.small>0){
-   const cutoff=hiddenCount(r.until.small,available.length,keepCount(c.chatMetadata))
-   if(cutoff<=0)return
+   const {hide}=retained(r,available.length,keepCount(c.chatMetadata))
+   if(!hide.length)return
+   const cutoff=hide[0][1]
    const valid=available.slice(0,cutoff).every((m,i)=>core[i]&&!core[i].is_system&&(core[i].original_mes??core[i].mes)===m.mes)
-   if(valid)core.splice(0,cutoff)
+   if(valid)for(const [lo,hi] of hide)core.splice(lo-1,hi-lo+1)
   }
  }catch(e){notify(e)}
 }
@@ -336,6 +353,61 @@ function fold(parent,title,copy){
  parent.append(d)
  return d
 }
+function progressEditor(task,s){
+ const editor=fold(task,'校正进度','填写该任务最后处理到的楼号，填 0 从头开始。回退时整批重做，向前跳过的楼层不会生成记忆。')
+ const base={chat:s.chat,revision:s.revision,until:s.until,len:s.len}
+ const kind=input(editor,'调整任务','small','select',kinds.map(k=>[k,jobNames[k]+' · 第 '+s.until[k]+' 楼']))
+ const target=input(editor,'处理到第几楼（含）',s.until.small,'number')
+ target.inputMode='numeric';target.min=0;target.max=s.len;target.step=1
+ const note=make('p')
+ const change=async(action,args={})=>{
+  if(!same(s.chat)||active.has(s.chat)||ctx().isGenerating?.())throw Error('请在当前聊天空闲时调整进度')
+  return rpc(action,{...base,...args})
+ }
+ async function finish(){
+  if(!same(s.chat))return
+  generation++;cache={};deferred={chat:s.chat,len:s.len}
+  await show('overview')
+ }
+ const save=button('预览调整',async()=>{
+  try{
+   const k=kind.value,n=+target.value
+   if(!target.value||!Number.isInteger(n)||n<0||n>s.len)throw Error('请填写 0 到 '+s.len+' 之间的整数')
+   const args={kind:k,target:n}
+   const p=await change('previewProgress',args)
+   if(!same(s.chat)||k!==kind.value||n!==+target.value||!editor.open)return
+   const details=[]
+   if(p.target!==n)details.push('第 '+n+' 楼位于一批中间，这一批需要完整重做。')
+   details.push(jobNames[k]+'进度将从第 '+p.from+' 楼改到第 '+p.target+' 楼。')
+   if(p.target<s.len)details.push('下次从第 '+(p.target+1)+' 楼开始。')
+   if(p.skip)details.push('第 '+p.skip[0]+'–'+p.skip[1]+' 楼将跳过本任务。'+(k==='small'?'这段原文不会隐藏。':''))
+   for(const type of kinds)if(p.effects[type])details.push('移出'+jobNames[type]+' '+p.effects[type]+' 批。')
+   if(p.effects.manual)details.push('同时移出 '+p.effects.manual+' 份后续手动表格快照。')
+   details.push('不删除聊天原文。仅保留最近一次调整备份，记忆更新前可以撤销。')
+   note.textContent=details.join('\n')
+   if(!confirm(note.textContent+'\n确认调整进度？'))return
+   await change('setProgress',{...args,confirmed:p.target})
+   await finish()
+  }catch(e){note.textContent=e.message}
+ },true)
+ function reset(){
+  target.value=s.until[kind.value]
+  target.max=kind.value==='large'?s.until.small:s.len
+  note.textContent=''
+ }
+ kind.onchange=reset
+ target.oninput=()=>{note.textContent=''}
+ editor.append(note)
+ const buttons=[save]
+ if(s.canUndo)buttons.push(button('撤销上次调整',async()=>{
+  try{
+   if(!confirm('恢复上次调整前的进度和记忆？'))return
+   await change('undoProgress')
+   await finish()
+  }catch(e){note.textContent=e.message}
+ }))
+ row(editor,...buttons)
+}
 function scheduleEditor(task,config,s,titles){
  const editor=fold(task,'周期与顺延','全局设置。顺延只推迟触发，不扩大本批范围。大总结还要等小总结覆盖对应楼层。')
  const fields={}
@@ -418,13 +490,13 @@ function overview(s,m,config,ver){
    info.textContent='请填写非负整数'
    return false
   }
-  const done=s.until.small,hidden=hiddenCount(done,s.len,n)
-  const range=(a,b)=>a===b?'第 '+a+' 楼':'第 '+a+'–'+b+' 楼'
+  const {hide,bridge,missing}=retained(s,s.len,n)
+  const ranges=rows=>rows.map(([a,b])=>a===b?'第 '+a+' 楼':'第 '+a+'–'+b+' 楼').join('、')
   const parts=[]
   if(!n)parts.push('衔接关闭')
-  if(done>hidden)parts.push('衔接'+range(hidden+1,done))
-  if(s.len>done)parts.push('未总结'+range(done+1,s.len)+'全部保留')
-  if(hidden===s.len)parts.push('全部正文均已总结，将全部隐藏')
+  if(bridge.length)parts.push('衔接'+ranges(bridge))
+  if(missing.length)parts.push('未总结'+ranges(missing)+'全部保留')
+  if(hide.length&&!bridge.length&&!missing.length)parts.push('全部正文均已总结，将全部隐藏')
   info.textContent=parts.join(' · ')
   return true
  }
@@ -459,6 +531,7 @@ function overview(s,m,config,ver){
  const task=card(grid,'记忆任务')
  const titles={table:'记忆表格',small:'小总结',large:'大总结',embedding:'向量索引'}
  scheduleEditor(task,config,s,titles)
+ progressEditor(task,s)
  const now=button(active.has(chat)?'处理中…':'立即总结',async()=>{
   if(!same(chat))throw Error('聊天已切换')
   if(ctx().isGenerating?.())throw Error('请等待本轮生成结束')
@@ -477,11 +550,16 @@ function overview(s,m,config,ver){
   if(!vec){
    info='每 '+config.period[k]+' 楼 · 顺延 '+config.delay[k]+' 楼'
    if(assigned){
-    info+=' · '+(plan.ready?'已到期':s.len<plan.trigger?'第 '+plan.trigger+' 楼触发':'等待小总结')
-    info+='\n下批 '+plan.start+'–'+plan.end+' 楼'
+    const when=plan.blocked?'小总结有缺口':plan.ready?'已到期':s.len<plan.trigger?'第 '+plan.trigger+' 楼触发':'等待小总结'
+    info+='\n下批 '+plan.start+'–'+plan.end+' 楼 · '+when
    }
   }
-  desc.append(make('b','',titles[k]),make('small','',info))
+  desc.append(make('b','',titles[k]))
+  if(!vec){
+   const label=s.until[k]?'进度至第 '+s.until[k]+' 楼':'尚未处理'
+   desc.append(make('small','mm-progress',label+(k==='large'&&!assigned?' · 可选，已停用':'')))
+  }
+  desc.append(make('small','',info))
   const btn=button(!assigned?'配置':vec?'补建':ready?(plan.ready?'执行':'提前'):'等待',async()=>{
    if(!assigned)return show('settings')
    if(vec){await rpc('build',{chat});return show()}
