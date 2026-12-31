@@ -7,7 +7,9 @@ const js=readFileSync(new URL('./'+file.js,import.meta.url),'utf8')
 class Element{
  children=[];dataset={};classList={toggle(){},add(){}}
  prepend(el){this.children.unshift(el)}
- append(...els){this.children.push(...els)}
+ setAttribute(k,v){this[k]=v}
+ add(el){this.children.push(el)}
+ append(...els){for(const el of els){el.parentElement=this;this.children.push(el)}}
  replaceChildren(...els){this.children=els}
  showModal(){this.open=true}
  close(){this.open=false;this.onclose()}
@@ -22,7 +24,12 @@ function fixture(){
   eventTypes:{CHAT_CHANGED:'switch',GENERATION_ENDED:'end'},getRequestHeaders:()=>({})
  }
  const env={
-  document:{createElement:()=>new Element(),body,querySelector:()=>host},
+  Option:class{constructor(text,value){this.text=text;this.value=value}},
+  document:{createElement:()=>new Element(),body,querySelector:s=>{
+   if(s==='#extensionsMenu')return host
+   if(s==='#st-memoir-wand')return host.children[0]
+   throw Error('unwanted selector '+s)
+  }},
   SillyTavern:{getContext:()=>c},clearTimeout,setTimeout,console:{warn(){}},
   async fetch(url,opts){
    assert.equal(url,'/api/plugins/st-memoir/rpc')
@@ -32,7 +39,10 @@ function fixture(){
     config:{ver:file.version,config:{assign:{},period:{table:10,small:20,large:100}}},
     sync:{revision:0,until:{small:20,table:10,large:0},counts:[1,1,0],fork:null,len:27},
     recall:{yaml:'事件',table:'表格',until:{small:20}},
-    demo:{chosen:[],channels:[],yaml:''}
+    demo:{chosen:[],channels:[],yaml:''},
+    rules:{global:[],local:[],rulesVersion:'a'},
+    saveRules:{rulesVersion:'b'},
+    testRules:{text:b.text,steps:[]}
    }
    return {ok:true,json:async()=>payload[b.action]}
   }
@@ -42,6 +52,9 @@ function fixture(){
 }
 test('registers launcher, settings, offline demo and both macros',async()=>{
  const {macros,host,body,requests}=fixture()
+ assert.equal(host.children.length,1)
+ assert.equal(host.children[0].id,'st-memoir-wand')
+ assert.equal(host.children[0].children[1].textContent,'拾忆')
  assert.equal(macros.memory_table(),'')
  assert.equal(macros.memory_recall(),'')
  await host.children[0].onclick()
@@ -96,4 +109,47 @@ test('changing chat while a request is pending never injects or removes anything
  await intercept(core)
  assert.equal(core.length,27)
  assert.equal(macros.memory_recall(),'')
+})
+
+test('wand opens modal; sample rules sort by phase, persist under card and close',async()=>{
+ const {host,body,requests}=fixture()
+ await host.children[0].onclick()
+ const dialog=body.children[0]
+ function find(el,s){
+  if(el.textContent===s)return el
+  for(const ch of el.children||[]){const result=find(ch,s);if(result)return result}
+ }
+ await find(dialog,'正则').onclick()
+ await find(dialog,'＋ 排除状态栏示例').onclick()
+ await find(dialog,'＋ 保留正文示例').onclick()
+ await find(dialog,'试跑草稿').onclick()
+ await find(dialog,'保存全部规则').onclick()
+ const save=requests.at(-1)
+ assert.equal(save.action,'saveRules')
+ assert.equal(save.scope,'c:test/')
+ assert.deepEqual(save.local.map(r=>r.mode),['extract','remove'])
+ assert.equal(save.global.length,0)
+ assert.ok(new RegExp(save.local[0].pattern).test('<正文>abc</正文>'))
+ await find(dialog,'关闭').onclick()
+ assert.equal(dialog.open,false)
+ const css=readFileSync(new URL('./'+file.css,import.meta.url),'utf8')
+ assert.match(css,/height:100dvh/)
+ assert.match(css,/max-width:none;max-height:none/)
+})
+test('query uses cleaned copy and keeps chat intact',async()=>{
+ const {env,c,intercept,requests}=fixture()
+ const send=env.fetch
+ env.fetch=async(url,opts)=>{
+  const res=await send(url,opts),body=JSON.parse(opts.body)
+  if(body.action==='sync'){
+   const s=await res.json()
+   res.json=()=>({...s,cleanQuery:true,rulesVersion:'ruleset'})
+  }
+  if(body.action==='cleanQuery')res.json=()=>({messages:[{name:'甲',text:'正文'}]})
+  return res
+ }
+ await intercept(c.chat.slice())
+ assert.equal(requests.at(-1).query,'甲 正文')
+ assert.equal(requests.at(-1).rulesVersion,'ruleset')
+ assert.equal(c.chat[26].mes,'第27层')
 })
