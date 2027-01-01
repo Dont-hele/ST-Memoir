@@ -237,3 +237,9 @@ body:has(dialog.memoir[open]){overflow:hidden}
 @media(max-width:540px){#st-memoir-panel .mm-slider input[type=number]{appearance:textfield}#st-memoir-panel .mm-slider input::-webkit-inner-spin-button{display:none}}
 body.st-memoir-open{overflow:hidden}
 #st-memoir-panel:has(.mm-editor) .mm-feedback{bottom:calc(5.4em + env(safe-area-inset-bottom,0px))}
+#st-memoir-panel .mm-explain{background:var(--wash);padding:.85em;border-radius:14px;margin:.5em 0 1em;font-size:.9em;overflow-wrap:anywhere}
+#st-memoir-panel .mm-stat{display:grid;grid-template-columns:1fr 1.55fr auto;align-items:center;gap:.4em;padding:.55em 0;border-bottom:1px solid var(--hair)}
+#st-memoir-panel .mm-stat b{color:var(--accent);font-variant-numeric:tabular-nums}
+#st-memoir-panel .mm-explain .mm-fold{margin:0}
+#st-memoir-panel .mm-fold>.mm-fold{padding-inline:.4em}
+#st-memoir-panel .mm-fold>.mm-fold>summary{color:var(--ink)}

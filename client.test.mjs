@@ -601,3 +601,31 @@ test('Alpha 14 restores only the selected chat and keeps theme global without re
  assert.equal(read("scoring({budget:1}).budget"),undefined)
  assert.equal(read("sourceLabel({batchSource:true,floors:[2,4,6],range:[0,7]})"),'批次 #0–7 · 3 条来源')
 })
+
+test('Alpha 15 extracts explicit output caps only and never exposes reasoning frames',async()=>{
+ const {env}=fixture()
+ assert.equal(env.maxOutputError('Invalid max_tokens value, the valid range of max_tokens is [1, 8192]'),8192)
+ assert.equal(env.maxOutputError('max_tokens must be less than or equal to 32000'),32000)
+ assert.equal(env.maxOutputError('maximum context length 65536 for input tokens'),undefined)
+ const meta={},frames=[]
+ const r=await env.decodeReply({choices:[{message:{reasoning_content:'hidden',content:'正文'},finish_reason:'stop'}]},(...a)=>frames.push(a),meta)
+ assert.equal(r.output,'正文');assert.equal(meta.reason,'stop')
+ assert.doesNotMatch(JSON.stringify(frames),/hidden/)
+ await assert.rejects(env.decodeReply({choices:[{finish_reason:'content_filter'}]}),/过滤/)
+})
+test('Alpha 15 adapts to explicit maximum once via the original task and does not retry context errors',async()=>{
+ const {env}=fixture()
+ let n=0
+ env.fetch=async(url,opts)=>{
+  const body=JSON.parse(opts.body)
+  if(body.action==='limitRetry'){
+   assert.equal(body.max,8192)
+   return Response.json({id:'job',native:{ticket:'new',args:{max_tokens:8192}}})
+  }
+  if(!n++)return Response.json({error:'max_tokens cannot exceed 8192'},{status:400})
+  assert.equal(body.max_tokens,8192)
+  return Response.json({choices:[{message:{content:'OK'}}]})
+ }
+ const r=await env.generateReply({id:'job',native:{ticket:'test',args:{max_tokens:65536}}})
+ assert.equal(r.attempt,2);assert.equal(r.output,'OK')
+})

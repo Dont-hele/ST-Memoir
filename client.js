@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.14',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.15',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -67,12 +67,13 @@ async function rpc(action,args={}){
 }
 const memo=new WeakMap()
 function fingerprint(m){
+ const old=memo.get(m)
+ if(old&&old.name===m.name&&old.user===m.is_user&&old.mes===m.mes&&typeof m.mes==='string')return old.id
  const t=JSON.stringify([m.name,m.is_user,m.mes])
- if(memo.get(m)?.t===t)return memo.get(m).id
  let x=2166136261,y=0
  for(let i=0;i<t.length;i++){x=Math.imul(x^t.charCodeAt(i),16777619);y=Math.imul(y,31)+t.charCodeAt(i)|0}
  const id=x+':'+y+':'+t.length
- memo.set(m,{id,t});return id
+ memo.set(m,{id,name:m.name,user:m.is_user,mes:m.mes});return id
 }
 async function sync(resumeIndex=false){
  const id=identity(),ms=messages()
@@ -94,7 +95,7 @@ async function sync(resumeIndex=false){
  return {...id,...state}
 }
 // Only consume a structured text result. Never execute a model-supplied function.
-async function decodeReply(res,progress=()=>{}){
+async function decodeReply(res,progress=()=>{},metadata={}){
  let output='',closed=false,truncated=false,usage,size=0
  const calls=new Map()
  const tool=(i,name,args)=>{
@@ -106,12 +107,17 @@ async function decodeReply(res,progress=()=>{}){
   calls.set(i,entry)
  }
  const add=p=>{
-  if(!p||p.error||p.type==='error')throw Error('酒馆或模型报告错误，请检查请求配置')
+  if(!p||p.error||p.type==='error')throw modelError(p?.error?.code||p?.status||0,JSON.stringify(p?.error||p))
   const a=p.choices?.[0],g=p.candidates?.[0],m=a?.delta||a?.message
-  const reason=a?.finish_reason||g?.finishReason||p.delta?.stop_reason||p.stop_reason
+  const reason=a?.finish_reason||p.finish_reason||g?.finishReason||p.delta?.stop_reason||p.stop_reason||p.promptFeedback?.blockReason||(m?.refusal?'refusal':null)
+  if(reason)metadata.reason=reason
+  if(!output&&(m?.reasoning_content||m?.reasoning||p.delta?.thinking||p.content_block?.type==='thinking'||g?.content?.parts?.some(x=>x.thought)))progress('','思考中')
   if(reason&&!['stop','STOP','end_turn','stop_sequence','tool_calls','tool_use','function_call'].includes(reason))truncated=true
   if(reason||p.type==='message_stop')closed=true
-  usage=p.usage||p.usageMetadata||usage
+  if(p.usage||p.usageMetadata||p.message?.usage){
+   const values=p.usage||p.usageMetadata||p.message?.usage
+   metadata.usage=usage={...usage,...JSON.parse(JSON.stringify(values,(_,x)=>typeof x==='number'||typeof x==='object'?x:undefined))}
+  }
   for(const [i,t] of (m?.tool_calls||[]).entries())tool(t.index??i,t.function?.name,t.function?.arguments)
   if(p.content_block?.type==='tool_use')tool(p.index,p.content_block.name,p.content_block.input)
   if(p.delta?.partial_json)tool(p.index,'',p.delta.partial_json)
@@ -120,7 +126,7 @@ async function decodeReply(res,progress=()=>{}){
   const blocks=p.responseContent?.parts??(Array.isArray(p.content)?p.content:null)
   let token=blocks??m?.content??a?.text??p.delta?.text??p.content??g?.content?.parts??p.response??p.text??''
   if(Array.isArray(token)){
-   token=token.filter(x=>!x.thought).map((x,i)=>{
+   token=token.filter(x=>!x.thought&&x.type!=='thinking'&&x.type!=='redacted_thinking').map((x,i)=>{
     if(x.functionCall)tool(i,x.functionCall.name,x.functionCall.args)
     if(x.type==='tool_use')tool(i,x.name,x.input)
     return x.text||''
@@ -156,7 +162,8 @@ async function decodeReply(res,progress=()=>{}){
    if(buf.trim())read(buf)
   }finally{reader.releaseLock()}
  }else{add(typeof res?.json==='function'?await res.json():res);closed=true}
- if(truncated||!closed)throw Error('响应截断，保留预览，未写入记忆')
+ if(/safety|refusal|content_filter|blocklist|prohibited/i.test(metadata.reason||''))throw Error('模型拒答或内容过滤，未写入记忆')
+ if(truncated||!closed)throw Error(/length|max_tokens/i.test(metadata.reason||'')?'响应截断，输出达到上限，保留预览，未写入记忆':'响应截断或缺少结束标志，保留预览，未写入记忆')
  if(calls.size){
   const [call]=calls.values()
   if(calls.size!==1||call.name!=='submit_story_output')throw Error('未收到可识别的工具正文')
@@ -165,9 +172,23 @@ async function decodeReply(res,progress=()=>{}){
  if(typeof output!=='string'||!output.trim()||output.length>1500000)throw Error('模型返回空响应或超出长度上限')
  return {output,usage}
 }
-async function generateReply(job,progress){
- const cfg=job.native||job
+function maxOutputError(message){
+ const s=String(message)
+ if(/context length|context window|上下文|input tokens|prompt tokens/i.test(s))return
+ const m=s.match(/(?:max[_ ]?(?:completion[_ ]?)?tokens|maxOutputTokens|max[_ ]output[_ ]tokens)[^\n]{0,110}?(?:less than or equal to|at most|must be <=|maximum(?: allowed)?(?: value)?(?: is| of)?|cannot exceed|<=|不得超过|上限为|\[\s*1\s*,)\s*[:=]?\s*(\d{2,8})\b/i)
+ return m?+m[1]:undefined
+}
+function modelError(status,message){
+ const s=String(message||'')
+ const limit=maxOutputError(s)
+ const type=limit?'超过模型输出上限':/context length|context window|input tokens|上下文/i.test(s)?'上下文超限':status===429?'请求频率或配额受限':status>=500?'上游服务异常':status===401||status===403?'鉴权失败':/refusal|content_filter|safety/i.test(s)?'模型拒答或内容过滤':'模型拒绝请求，请检查参数'
+ return Object.assign(Error(type+(status?' · HTTP '+status:'')),{limit,http:status,retry:!limit&&(status===429||status>=500)})
+}
+async function generateReply(job,progress=()=>{},metadata={}){
+ let cfg=job.native||job,adjusted=false,retries=0
  for(let attempt=1;;attempt++){
+  Object.assign(metadata,{attempt,reason:'',http:null,usage:null})
+  progress('','等待响应')
   try{
    let response
    if(job.native){
@@ -176,12 +197,22 @@ async function generateReply(job,progress){
     response=await fetch('/api/plugins/st-memoir/api/backends/chat-completions/generate',{
      method:'POST',headers,body:JSON.stringify(cfg.args),cache:'no-store',signal:AbortSignal.timeout(1200000)
     })
-    if(!response.ok)throw Object.assign(Error('酒馆请求 HTTP '+response.status),{retry:response.status===429||response.status>=500})
-   }else response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,job.messages??[{role:'user',content:job.prompt}],job.max||4096,{extractData:false,includePreset:false,stream:job.stream!==false},job.sampling||{})
-   return {...await decodeReply(response,progress),attempt}
+    metadata.http=response.status
+    if(!response.ok)throw modelError(response.status,await response.text())
+   }else response=await ctx().ConnectionManagerRequestService.sendRequest(job.profile,job.messages??[{role:'user',content:job.prompt}],job.max||65536,{extractData:false,includePreset:false,stream:job.stream!==false},job.sampling||{})
+   return {...await decodeReply(response,progress,metadata),attempt}
   }catch(e){
-   if(attempt>(cfg.retries??0)||!(e.retry||e instanceof TypeError||/status (429|5\d\d)/.test(e.message)))throw e
-   await sleep(1000*(cfg.retryDelay??[3,10,30][attempt-1]))
+   const max=e.limit||maxOutputError(e.message)
+   if(max&&!adjusted&&job.id&&max<(cfg.args?.max_tokens||job.max||65536)){
+    const replacement=await rpc('limitRetry',{id:job.id,chat:job.chat,max})
+    adjusted=true;job={...job,...replacement};cfg=job.native||job
+    continue
+   }
+   if(retries>=(cfg.retries??0)||!(e.retry||e instanceof TypeError||/status (429|5\d\d)/.test(e.message)))throw e
+   const delay=cfg.retryDelay??[3,10,30][retries]
+   retries++
+   progress('',(e.http?'HTTP '+e.http+' · ':'')+'等待重试至 '+(Date.now()+delay*1000))
+   await sleep(1000*delay)
   }
  }
 }
@@ -189,26 +220,46 @@ async function testProfile(profile){
  const result=await rpc('test',{profile})
  return result.native?(await generateReply(result)).output.slice(0,200):result.text
 }
+const liveJobs=new Map()
+// Save only handles when navigating away. Closing the panel leaves the request alive.
+globalThis.addEventListener?.('pagehide',event=>{
+ if(!event.persisted)try{sessionStorage.setItem('memoir.interrupted',JSON.stringify([...liveJobs]))}catch{}
+})
+async function recoverJobs(){
+ try{
+  const saved=JSON.parse(sessionStorage.getItem('memoir.interrupted')||'[]')
+  sessionStorage.removeItem('memoir.interrupted')
+  for(const [id,chat] of saved)await rpc('interruptJob',{id,chat}).catch(()=>{})
+ }catch{}
+}
 async function viaST(chat,job){
- let last=0,pending,final=''
- const preview=text=>{
+ let last=0,pending,final='',stage=''
+ const meta={}
+ liveJobs.set(job.id,chat)
+ const preview=(text,next='生成正文')=>{
   final=text
-  if(!pending&&Date.now()-last>600){
-   last=Date.now()
-   pending=rpc('progress',{chat,id:job.id,text}).catch(()=>{}).finally(()=>{pending=null})
+  if(!pending&&(stage!==next||Date.now()-last>1000)){
+   stage=next;last=Date.now()
+   pending=rpc('progress',{chat,id:job.id,text,stage,...meta}).catch(()=>{}).finally(()=>{pending=null})
   }
  }
  try{
-  const {output,usage,attempt}=await generateReply(job,preview)
+  const {output,usage,attempt}=await generateReply({...job,chat},preview,meta)
   await pending
-  await rpc('repair',{chat,id:job.id,text:output,fromProvider:true,usage,attempt})
+  if(output.length>5000)await rpc('progress',{chat,id:job.id,stage:'解析校验',text:output,...meta}).catch(()=>{})
+  await rpc('repair',{chat,id:job.id,text:output,fromProvider:true,...meta,usage,attempt})
   if(same(chat))feedback('生成完成，可在任务日志查看结果','success')
  }catch(e){
   await pending
-  if(final)await rpc('progress',{chat,id:job.id,text:final}).catch(()=>{})
-  await rpc('fail',{chat,id:job.id,error:e.message}).catch(()=>{})
+  const error=e.name==='TimeoutError'?'请求超时':e instanceof SyntaxError?'响应格式错误，无法解析 JSON':e.message
+  await rpc('fail',{chat,id:job.id,text:final,error,...meta}).catch(()=>{})
   notify(e)
- }
+ }finally{liveJobs.delete(job.id)}
+}
+function stageText(j){
+ const stage=(j.stage||'等待响应').replace(/等待重试至 (\d+)/,(_,n)=>Math.max(0,Math.ceil((+n-Date.now())/1000))+' 秒后重试')
+ const running=['running','browser'].includes(j.status)
+ return [j.status==='interrupted'?'已中断':stage,((running?Date.now()-j.at:j.ms??0)/1000).toFixed(1)+' 秒',j.first!=null?'首字 '+j.first+' ms':'',(j.chars??j.output?.length??0)+' 字',j.attempt?'第 '+j.attempt+' 次':'',j.http?'HTTP '+j.http:'',j.reason].filter(Boolean).join(' · ')
 }
 async function start(state,kind,end,scheduled=false,redoStart=null,options={}){
  const {chat,revision,scope}=state
@@ -310,7 +361,7 @@ function hideControls(parent,s,m){
 }
 async function waitJob(chat,id,onUpdate){
  while(same(chat)){
-  const j=await rpc('log',{chat,id})
+  const j=await rpc('log',{chat,id,brief:true})
   onUpdate?.(j)
   if(!['browser','running'].includes(j.status)){
    if(!['done','staged','review'].includes(j.status))throw Error(j.error||'任务中断，请查看日志')
@@ -430,7 +481,7 @@ async function maintain(manual=false,sent=false){
     for(let j=0;j<1200;j++){
      await sleep(1000)
      if(!same(chat))return
-     const row=(await rpc('logs',{chat})).find(l=>l.id===id)
+     const row=(await rpc('logs',{chat,id})).find(l=>l.id===id)
      if(row?.status==='done'){changed=true;if(k==='small')await reconcileHide(chat);return}
      if(!['running','browser'].includes(row?.status))throw Error(row?.error||'后台任务中止')
     }
@@ -549,7 +600,7 @@ function button(label,fn,primary=false){
   try{
    feedback(name)
    await fn()
-  }catch(e){notify(e);if(win.open)main.prepend(make('p','warn',e.message))}
+  }catch(e){notify(e);if(win.open)main.append(make('p','warn',e.message))}
   finally{clearTimeout(timer);el.disabled=false;el.setAttribute('aria-busy','false')}
  }
  return el
@@ -940,7 +991,7 @@ async function show(which=view,selectedJob){
   else if(which==='jobs')await jobsPanel(s,effective(config,scopes),epoch)
   else if(which==='health')await healthPanel(s,epoch)
   else if(which==='wizard')await wizard(s,effective(config,scopes),epoch)
-  else if(which==='logs')await logs(chat,epoch,selectedJob)
+  else if(which==='logs')await logs(chat,epoch,selectedJob,config)
   else if(pane==='library')await library(chat,s,epoch)
   else if(which==='manualRecall')laboratory(chat,config,epoch)
   else if(which==='record')await record(chat,config,epoch)
@@ -1194,18 +1245,42 @@ function numberFields(parent,source,defs){
  }
 }
 const generationFields=[
- ['max','最大输出 Token',1,null,'默认 4096'],['temperature','温度',0,null,'',true],
+ ['max','最大输出 Token',1,null,'软上限 65536'],['temperature','温度',0,null,'',true],
  ['topK','Top K',0],['topP','Top P',0,1,'0–1',true],
 ]
 const retriesField=['retries','失败重试（0–3）',0,3,'默认 0']
+function thinkingEditor(parent,source={}){
+ const panel=fold(parent,'思考模式','留空跟随服务端默认。手动选择协议，强度可留空。自定义请求体同名字段优先。')
+ const fmt=input(panel,'思考参数格式',source?.format||'','select',[['','跟随模型'],['deepseek','DeepSeek'],['openai','OpenAI'],['gemini','Gemini'],['anthropic','Anthropic'],['custom','自定义 JSON']])
+ const mode=input(panel,'思考开关',source?.mode||'default','select',[['default','模型默认'],['enabled','开启'],['disabled','关闭']])
+ const control=make('div');panel.append(control)
+ let effort,budget
+ function paint(){
+  control.replaceChildren()
+  mode.parentElement.hidden=!fmt.value||fmt.value==='custom'
+  effort=budget=null
+  if(mode.parentElement.hidden||mode.value!=='enabled')return
+  const levels={deepseek:['high','max'],openai:['minimal','low','medium','high','xhigh'],gemini:['minimal','low','medium','high'],anthropic:['low','medium','high','max']}[fmt.value]
+  const level=levels.includes(source?.effort)?source.effort:''
+  effort=input(control,'思考强度',level,'select',[['','模型默认'],...levels.map(x=>[x,x])])
+  if(['gemini','anthropic'].includes(fmt.value)){
+   budget=input(control,'思考预算（可选）',source?.budget??'','number')
+   effort.onchange=()=>{budget.parentElement.hidden=!!effort.value}
+   effort.onchange()
+  }
+ }
+ fmt.onchange=mode.onchange=paint;paint()
+ return ()=>({format:fmt.value,mode:mode.value,effort:effort?.value||'',budget:budget&&!effort.value&&budget.value?budget.valueAsNumber:undefined})
+}
 function generationSettings(parent,p){
  const readNumbers=numberFields(parent,p,generationFields)
  const retryBox=make('div');parent.append(retryBox)
+ const getThinking=thinkingEditor(parent,p.thinking)
  const retries=numberFields(retryBox,p,[retriesField])
  let stream=p.stream!==false
  switchRow(parent,'流式输出',stream).onToggle=v=>{stream=v}
  parent.append(make('p','','采样项留空时不传，填 0 会发送 0。请按模型支持情况设置，部分接口不接受 Top K。'))
- return {update:st=>{retryBox.hidden=st},read:()=>({...readNumbers(),...(!retryBox.hidden?retries():{}),stream})}
+ return {update:st=>{retryBox.hidden=st},read:()=>({...readNumbers(),thinking:getThinking(),...(!retryBox.hidden?retries():{}),stream})}
 }
 function taskOverrides(parent,src){
  const title=fold(parent,'单独设置生成参数','留空沿用连接参数。重试仅用于直连接口。')
@@ -1422,7 +1497,7 @@ function settings(c,admin){
  const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
- const options=input(more,'评分参数 · 最多 25 个事件',fmt({min:42,detail:46,sim:.35,limit:25,graph:true,prf:true,weights:defaults,...c.options}),'area')
+ const options=input(more,'评分参数 · 最多 25 个事件',fmt({min:42,detail:46,sim:.35,limit:25,floor:3,common:true,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
   const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:{...c.overrides},options:parseJSON(options.value)}
   for(const k in selects){
@@ -1681,7 +1756,7 @@ function reviewRedo(parent,chat,j){
 }
 function scoring(o={}){
  const {budget,...rest}=o
- return {min:42,detail:46,sim:.35,limit:25,graph:true,prf:true,dual:true,...rest,weights:{...defaults,...rest.weights}}
+ return {min:42,detail:46,sim:.35,limit:25,floor:3,common:true,graph:true,prf:true,dual:true,...rest,weights:{...defaults,...rest.weights}}
 }
 function scoreEditor(parent,official,seed,onChange){
  const body=make('div','mm-score'),notice=make('p','warn')
@@ -1700,8 +1775,8 @@ function scoreEditor(parent,official,seed,onChange){
    const a=x.weights[k]
    if(!Array.isArray(a)||a.length!==4||!a.some(v=>v>0)||a.some(v=>!Number.isFinite(v)||v<0))throw Error('每组需要四个非负权重，不能全部为零')
   }
-  for(const k of ['min','detail','sim','limit'])if(!Number.isFinite(x[k])||x[k]<0||x[k]>({sim:1,limit:25}[k]??100)||k==='limit'&&!Number.isInteger(x[k]))throw Error('请检查各项范围，事件上限为 0–25 的整数')
-  for(const k of ['prf','graph','dual'])if(typeof x[k]!=='boolean')throw Error('请检查评分开关')
+  for(const k of ['min','detail','sim','limit','floor'])if(!Number.isFinite(x[k])||x[k]<0||x[k]>({sim:1,limit:25,floor:25}[k]??100)||['limit','floor'].includes(k)&&!Number.isInteger(x[k]))throw Error('请检查各项范围，事件上限为 0–25 的整数')
+  for(const k of ['prf','graph','dual','common'])if(typeof x[k]!=='boolean')throw Error('请检查评分开关')
   return x
  }
  function refresh(){
@@ -1726,8 +1801,9 @@ function scoreEditor(parent,official,seed,onChange){
    reset.setAttribute('aria-label','重置'+label)
    line.append(name,range,num,reset);root.append(line)
   }
-  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','事件上限',25,1]])slider(body,label,o,k,max,step,start[k])
-  for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
+  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','事件上限',25,1],['floor','保底事件',25,1]])slider(body,label,o,k,max,step,start[k])
+  for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询'],['common','通用中文词典']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
+  body.append(make('small','','保底只补足正分事件，最多取事件上限，设为 0 可关闭。细节仍需通过独立阈值。'))
   for(const k of ['E','D']){
    const d=fold(body,(k==='E'?'事件':'细节')+'通道权重'),w=o.weights[k],bar=make('div','mm-stack'),ratio=make('p')
    d.append(bar,ratio)
@@ -1748,6 +1824,27 @@ function scoreEditor(parent,official,seed,onChange){
  return {read,source,reset,official:x=>{official=x}}
 }
 const tokenCount=s=>Math.ceil((s.match(/[\u3000-\u9fff]/g)||[]).length*.75+s.length/4)
+const channelNames=['Tag 向量','Tag BM25','正文向量','正文 BM25']
+function explainScore(parent,r,e){
+ const num=x=>x==null?'未使用':Number(x).toFixed(2)
+ const notes=make('div','mm-explain')
+ if(e.intent)notes.append(make('b','mm-good','覆盖问题 '+e.intent+' · '+r.parts[e.intent-1]))
+ for(const [name,values] of [['命中',e.hits],['标签',e.evidence],['扩展命中',e.related]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
+ const kinds=e.parent?'D':'E',actual=r.effective?.[kinds]
+ for(const [i,name] of channelNames.entries()){
+  const v=e.raw?.[name]
+  const line=make('div','mm-stat')
+  line.append(make('span','',name),make('span','',actual?.[i]===0?(r.opts?.weights?.[kinds]?.[i]===0?'未启用':'本轮无贡献'):v?v[0]+' · 第 '+v[1]+' 名':'未命中'),make('b','',actual?actual[i].toFixed(1)+'%':''))
+  notes.append(line)
+ }
+ notes.append(make('p','','基础 '+num(e.base)+'　直接 '+num(e.direct)+'　扩散 '+num(e.graph)+'　反馈 '+num(e.prf)),make('p','','去除人物后相似度　'+num(e.semantic)),make('p','','冲突扣分 '+num(e.penalty)+'　去重扣分 '+num(e.deduction??0)))
+ if(e.path)notes.append(make('p','','扩散路径　'+e.path.map(id=>r.paths?.[id]||'关联切片').join(' → ')))
+ rawPanel(notes,'原始评分数据',e)
+ parent.append(notes)
+}
+function lazyScore(panel,r,e){
+ panel.addEventListener('toggle',()=>{if(panel.open&&!panel.querySelector('.mm-explain'))explainScore(panel,r,e)})
+}
 function rankPanel(parent,r,base){
  const entries=x=>[...x.chosen,...x.skipped],earlier=new Map(entries(base).map((e,i)=>[e.id,{e,i}]))
  const n=x=>x.chosen.reduce((s,e)=>s+e.details.length,0),delta=x=>(x>0?'+':'')+x
@@ -1755,7 +1852,15 @@ function rankPanel(parent,r,base){
  info.append(make('p','',(r.events!=null?'记忆库 '+r.events+' 个事件 · '+r.details+' 条细节 · ':'')+'候选 '+r.candidateCount+' 条 · YAML 约 '+tokenCount(r.yaml)+' Token'))
  if(r!==base)info.append(make('p','','相较首次结果　事件 '+delta(r.chosen.length-base.chosen.length)+'　细节 '+delta(n(r)-n(base))+'　Token '+delta(tokenCount(r.yaml)-tokenCount(base.yaml))))
  if(r.warning)info.append(make('p','warn',r.warning))
- if(r.focus)fold(info,'去除人物后的查询').append(make('p','',r.focus))
+ const count=r.chosen.filter(x=>x.fallback).length
+ info.append(make('small','','含保底 '+count+' 个 · '+(r.cached?'复用缓存':'首次检索')+' · 覆盖 '+r.coverage+' 楼'))
+ const steps=fold(info,'检索过程')
+ if(r.people?.length)steps.append(make('p','','人物　'+r.people.join('、')))
+ if(r.focus)steps.append(make('p','','去除人物后的查询　'+r.focus))
+ for(const [i,t] of (r.parts||[]).entries())steps.append(make('p','','问题 '+(i+1)+'　'+t))
+ if(r.extra?.length)fold(steps,'词典扩展 · '+r.extra.length).append(...r.extra.map(x=>make('p','',x.source+' · '+(x.type==='ACTION'?'动作':'概念')+'　'+x.from+' → '+x.to)))
+ for(const [type,w] of Object.entries(r.effective||{}))steps.append(make('p','',(type==='E'?'事件':'细节')+'实际权重　'+w.map((v,i)=>channelNames[i]+' '+v.toFixed(1)+'%').join(' · ')))
+ if(r.times)steps.append(make('small','',Object.entries(r.times).map(([k,n])=>k+' '+n.toFixed(1)+' ms').join(' · ')))
  fold(info,'召回宏预览').append(make('pre','',r.yaml||'没有入选事件'))
  const hits=card(parent,'事件排名'),filters=make('div','mm-sub'),list=make('div')
  hits.append(filters,list)
@@ -1772,19 +1877,19 @@ function rankPanel(parent,r,base){
    p.firstElementChild.append(top)
    p.append(make('small','','来源楼层　'+e.item.floors.map(f=>'#'+f).join('、')),make('p','',e.item.content))
    for(const d of e.details)p.append(make('p','mm-good','细节 · '+d.content))
-   p.append(make('pre','',fmt({命中:e.hits,标签:e.evidence,直接:e.direct,基础:e.base,语义:e.semantic,扩散:e.graph,路径:e.path,反馈:e.prf,冲突扣分:e.penalty,去重扣分:e.deduction,原始分与名次:e.raw})))
+   lazyScore(p,r,e)
   }
   if(mode!=='仅入选')for(const {e} of earlier.values())if(!entries(r).some(x=>x.id===e.id))list.append(make('p','','退出候选 · '+e.item.content.slice(0,55)))
   if(!list.children.length)list.append(make('p','','没有符合条件的事件'))
  }
  render(loadUI('filter.'+view,'全部'))
- const scores=card(parent,'四路候选 · 前 100 条','各路显示原始分和名次，未命中的通道省略。')
+ const scores=card(parent,'四路候选 · 前 100 条','展开查看原始分、名次和本轮实际权重。')
  for(const e of r.channels){
-  const item=fold(scores,(e.parent?'细节':'事件')+' · '+e.reason+' · '+e.content)
+  const item=fold(scores,(e.parent?'细节':'事件')+' · '+e.reason+' · '+e.content.slice(0,44))
   item.firstElementChild.className=e.reason==='入选'?'mm-good':'mm-muted'
-  item.append(make('pre','',fmt(e.raw)))
+  lazyScore(item,r,e)
  }
- fold(scores,'反馈扩展词').append(make('pre','',fmt(r.expanded)))
+ if(r.expanded?.length)fold(scores,'反馈扩展词').append(make('p','',r.expanded.map(x=>x[0]).join('、')))
 }
 function laboratory(chat,c,epoch,original){
  const real=!!original,key=real?'lastReal':'lastManual'
@@ -1846,7 +1951,42 @@ async function record(chat,c,epoch){
  if(!original){card(main,'还没有真实召回','开启召回并在预设里加入宏后，正常生成一轮即可查看。');return}
  laboratory(chat,c,epoch,original)
 }
-async function logs(chat,epoch,selectedJob){
+function rawPanel(parent,title,object){
+ const d=fold(parent,title)
+ d.ontoggle=()=>{
+  if(!d.open||d.childElementCount>1)return
+  const txt=fmt(object)
+  d.append(make('pre','',txt),button('复制数据',async()=>{await navigator.clipboard.writeText(txt);feedback('已复制','success')}))
+ }
+ return d
+}
+function retryBox(detail,chat,j,c){
+ if(!j.sequence)return
+ const send=async (profileId,params)=>{
+  if(!same(chat)||!await ask('按原消息重新请求，可能计费。只对本次生效，确定继续？'))return
+  await sync()
+  const r=await rpc('retryJob',{chat,id:j.id,profileId,params})
+  if(j.sandbox){
+   const key='trial.'+j.kind
+   saveUI(key,{...loadUI(key,{},chat),id:r.id},chat)
+  }
+  void viaST(chat,r)
+  await show('logs',r.id)
+ }
+ detail.append(button('原参数重试',()=>send()))
+ const panel=fold(detail,'调整参数后重试','沿用原请求消息，不更改已保存的预设。')
+ const profile=input(panel,'临时预设','','select',[['','原预设'],...presetOptions(c,j.kind)])
+ const box=make('div');panel.append(box)
+ let read
+ function draw(){
+  const params=profile.value?c.profiles.find(x=>x.id===profile.value):{...j.params,max:j.params?.requested}
+  box.replaceChildren()
+  read=generationSettings(box,params).read
+ }
+ profile.onchange=draw;draw()
+ panel.append(button('使用临时参数重试',()=>send(profile.value,read())))
+}
+async function logs(chat,epoch,selectedJob,c){
  const jobTitle=j=>(j.redo?'重做小总结':names[j.kind]||'历史任务')+' · '+rangeLabel(j.start,j.end)
  const status=j=>({staged:'试跑待确认',review:'待确认',done:'已完成',running:'生成中',browser:'酒馆生成中',failed:'失败',interrupted:'已中断',discarded:'已放弃',undone:'已撤销'}[j.status]||j.status)
  const labels=new Map()
@@ -1858,19 +1998,46 @@ async function logs(chat,epoch,selectedJob){
   if(!await ask('删除本聊天已结束的任务日志？待确认的重做预览也会清除，已入库记忆不受影响。'))return
   await rpc('clearLogs',{chat});await show()
  }))
- const details=make('div');main.prepend(details)
- let selected
+ const details=make('div');body.before(details)
+ let selected,live
  async function pick(id){
+  if(selected!==id)live=null
   selected=id;saveUI('log',id,chat);clearTimeout(timer)
-  const j=await rpc('log',{chat,id})
+  const j=await rpc('log',{chat,id,brief:!!live})
   if(epoch!==pageId||selected!==id)return
   const pending=['running','browser'].includes(j.status)
+  if(pending&&live){
+   live.progress.textContent=stageText(j)
+   live.raw.textContent=j.output
+   timer=setTimeout(()=>pick(id).catch(notify),950)
+   return
+  }
+  live=null
   details.replaceChildren()
   if(labels.has(id))labels.get(id).textContent=jobTitle(j)+' · '+status(j)
   if(j.status==='review')reviewRedo(details,chat,j)
   if(j.status==='staged')stageReview(details,chat,j)
   const detail=card(details,jobTitle(j),j.error||status(j))
-  detail.append(make('pre','',fmt({方案:j.planName,model:j.model,firstMs:j.first,totalMs:j.ms,usage:j.usage,preview:j.preview})))
+  const progress=make('p',j.error?'mm-muted':'mm-good',stageText(j))
+  detail.append(make('p','',[j.planName,j.model].filter(Boolean).join(' · ')),progress)
+  if(pending){
+   const raw=make('pre','',j.output.slice(-1200))
+   live={progress,raw};detail.append(raw)
+   timer=setTimeout(()=>pick(id).catch(notify),950)
+   return
+  }
+  rawPanel(detail,'诊断信息 · 已隐藏原文',{任务:j.kind,状态:j.status,阶段:j.stage,结束原因:j.reason,HTTP:j.http,参数:j.params,耗时:j.ms,首字:j.first,次数:j.attempt,用量:j.usage})
+  if(j.kind==='small'&&j.status==='done'){
+   const vector=make('p');detail.append(vector)
+   const poll=async()=>{
+    if(epoch!==pageId||selected!==id)return
+    const v=await rpc('indexProgress',{chat})
+    vector.textContent=v.index
+    if(v.busy&&epoch===pageId&&selected===id)timer=setTimeout(()=>poll().catch(notify),1000)
+   }
+   void poll().catch(notify)
+  }
+  if(['failed','interrupted'].includes(j.status))retryBox(detail,chat,j,c)
   if(j.outputRules?.length)detail.append(make('p','','模型返回规则在收齐后执行。流式预览为原始内容，手动修复直接解析，不重复处理。'))
   if(j.edited)detail.append(make('p','','已按编辑结果写入'),make('pre','',j.kind==='table'?fmt(j.acceptedTable):j.output))
   if(j.originalOutput!=null){
@@ -1880,7 +2047,7 @@ async function logs(chat,epoch,selectedJob){
   const req=make('details');req.append(make('summary','','完整提示词'),make('pre','',j.prompt));detail.append(req)
   if(!edit.readOnly)detail.append(button('重新解析并提交',async()=>{await rpc('repair',{chat,id,text:edit.value});if(j.kind==='small'&&!j.sandbox&&!j.redo)await reconcileHide(chat);await show('logs',id)},true))
   detail.append(button('导出日志',()=>download(j,'Memoir-Log')))
-  if(pending)timer=setTimeout(()=>pick(id).catch(notify),650)
+
  }
  for(const j of arr){
   const btn=button(jobTitle(j)+' · '+status(j),async()=>{await pick(j.id);main.scrollTop=0})
@@ -1889,6 +2056,7 @@ async function logs(chat,epoch,selectedJob){
  await pick(selectedJob||arr.find(j=>j.id===loadUI('log',null,chat))?.id||arr.find(j=>j.status==='review')?.id||arr[0].id)
 }
 function install(){
+ void recoverJobs()
  const c=ctx()
  reg('memory_table','table');reg('memory_recall','yaml')
  const brand=make('b','mm-brand','拾忆')
@@ -1906,10 +2074,8 @@ function install(){
  theme.className='mm-theme'
  head.append(brand,demo,theme,close)
  globalThis.addEventListener?.('pagehide',capturePage)
- let scrollTimer
- const stash=()=>{clearTimeout(scrollTimer);scrollTimer=setTimeout(capturePage,180)}
- main.addEventListener?.('toggle',stash,true)
- main.addEventListener?.('scroll',stash,{passive:true})
+ let foldTimer
+ main.addEventListener?.('toggle',()=>{if(readyPage){clearTimeout(foldTimer);foldTimer=setTimeout(capturePage,220)}},true)
  for(const [id,name] of Object.entries({overview:'概览',library:'记忆库',record:'召回',jobs:'任务',prompts:'方案',settings:'设置'})){
   const b=button(name,()=>show(loadUI('pane.'+id,id)));b.dataset.key=id;tabs.append(b)
  }
@@ -1989,18 +2155,18 @@ function capturePage(){
  if(!readyPage)return
  const marks={}
  for(const [i,d] of [...(main.querySelectorAll?.('details')||[])].entries())marks[i+'|'+d.firstElementChild?.textContent.slice(0,32)]=d.open
- saveUI('page.'+view,{marks,top:main.scrollTop})
+ saveUI('page.'+view,{marks})
 }
 function restorePage(which){
- const {marks={},top=0}=loadUI('page.'+which,{})
+ const {marks={}}=loadUI('page.'+which,{})
  for(const [i,d] of [...(main.querySelectorAll?.('details')||[])].entries()){
   const k=i+'|'+d.firstElementChild?.textContent.slice(0,32)
   if(Object.hasOwn(marks,k))d.open=marks[k]
  }
- main.scrollTop=top
  readyPage=true
 }
 function clearUI(){
+ for(const k of kinds)previews.delete(uiKey('trial.'+k,uiChat))
  const keys=new Set(uiCache.keys())
  try{for(let i=0;i<localStorage.length;i++)keys.add(localStorage.key(i))}catch{}
  for(const key of keys){
@@ -2044,11 +2210,11 @@ async function termManager(chat,data,epoch){
   const m=structuredClone(data.meta)
   const q=input(body,'搜索词条或标准名',loadUI('lens',''))
   const list=make('div')
-  const add=fold(body,'新增词条','格式示例　ALIAS>阿禾　或　RELATION>沈禾>师父　或　SYNONYM>地点>南渡口')
+  const add=fold(body,'新增词条','格式示例　ALIAS>阿禾　或　RELATION>沈禾>师父　或　SYNONYM>地点>南渡口、ACTION>重铸、CONCEPT>灵刃')
   const path=input(add,'词条路径'),value=input(add,'标准名')
   add.append(button('添加至草稿',()=>{
    const k=path.value.trim()
-   if(!/^(ALIAS>[^>]+|(RELATION|SYNONYM)>[^>]+>[^>]+)$/.test(k)||!value.value.trim()||m.terms[k])throw Error('请检查路径、名称是否完整或已存在')
+   if(!/^((?:ALIAS|ACTION|CONCEPT)>[^>]+|(RELATION|SYNONYM)>[^>]+>[^>]+)$/.test(k)||!value.value.trim()||m.terms[k])throw Error('请检查路径、名称是否完整或已存在')
    m.terms[k]=value.value.trim();path.value=value.value=q.value='';render()
   }))
   row(body,button('保存词库修改',async()=>{
@@ -2056,10 +2222,58 @@ async function termManager(chat,data,epoch){
    await writeTree(chat,data,data.table,m);await finishLibrary(chat)
   },true),button('重新统计',()=>populate()))
   body.append(list)
+  const vocab=fold(body,'BM25 词频与权重 · '+out.vocab.length)
+  const grid=make('div','mm-param-grid');vocab.append(grid)
+  const type=input(grid,'类别','','select',[['','全部类别'],...[...new Set(out.vocab.map(t=>t.kind))].map(x=>[x,x])])
+  const sort=input(grid,'排序','count','select',[['count','事件数'],['weight','权重从低到高'],['name','名称']])
+  const rows=make('div')
+  let changed=false,page=0
+  switchRow(vocab,'只看手动调整',false).onToggle=v=>{changed=v;page=0;drawVocab()}
+  vocab.append(button('全部恢复自动权重',async()=>{
+   if(await ask('清除本聊天全部手动权重？保存词库修改后生效。')){m.tuning={};page=0;drawVocab()}
+  }),rows)
+  type.onchange=sort.onchange=()=>{page=0;drawVocab()}
+  function drawVocab(){
+   const manual=t=>Object.hasOwn(m.tuning,t.name)
+   const weight=t=>manual(t)?m.tuning[t.name]:t.auto??t.weight
+   const all=out.vocab.filter(t=>(!type.value||type.value===t.kind)&&(!changed||manual(t))&&t.name.includes(q.value.trim()))
+   if(sort.value==='name')all.sort((a,b)=>a.name.localeCompare(b.name,'zh'))
+   if(sort.value==='weight')all.sort((a,b)=>weight(a)-weight(b))
+   const end=Math.max(0,Math.ceil(all.length/30)-1)
+   page=Math.min(page,end)
+   rows.replaceChildren(make('small','',all.length+' 个词 · 第 '+(page+1)+' / '+(end+1)+' 页'))
+   for(const t of all.slice(page*30,page*30+30)){
+    const d=fold(rows,''),heading=d.firstElementChild
+    const label=()=>{heading.textContent=t.name+' · '+t.kind+' · '+t.count+' 次 · '+Math.round(t.ratio*100)+'% · '+(manual(t)?'手动 ':'自动 ')+weight(t)}
+    label()
+    d.ontoggle=()=>{
+     if(!d.open||d.childElementCount>1)return
+     const f=input(d,'权重 · 自动值 '+(t.auto??t.weight),m.tuning[t.name]??'','number')
+     f.min=0;f.max=3;f.step='.001'
+     f.oninput=()=>{if(f.value==='')delete m.tuning[t.name];else m.tuning[t.name]=f.valueAsNumber;label()}
+     d.append(button('恢复自动',()=>{delete m.tuning[t.name];drawVocab()}))
+    }
+   }
+   if(end){
+    const prev=button('上一页',()=>{page--;drawVocab()}),next=button('下一页',()=>{page++;drawVocab()})
+    prev.disabled=!page;next.disabled=page>=end
+    row(rows,prev,next)
+   }
+  }
+  if(out.dictionary){
+   const d=out.dictionary
+   const common=fold(body,'通用词典 · '+(out.enabled?'已启用':'已关闭'),d.name+' · '+d.version+' · '+d.synsets+' 组。仅本地检索，开关位于评分配置。')
+   const field=input(common,'查找通用词'),result=make('div')
+   common.append(button('查词',async()=>{
+    const {items}=await rpc('common',{chat,term:field.value})
+    result.replaceChildren(...items.map(x=>make('p','',(x.type==='ACTION'?'动作':'概念')+' · '+x.words.join('、'))))
+    if(!items.length)result.append(make('p','','未找到该词'))
+   }),result)
+  }
   function render(){
-   list.replaceChildren()
+   list.replaceChildren();drawVocab()
    const match=k=>String(k).includes(q.value.trim())
-   for(const [title,entries,type] of [['待确认',m.pending,'pending'],['自动与已确认',m.terms,'terms'],['手写规则',out.manual,'manual'],['BM25 词频与权重',out.vocab,'vocab']]){
+   for(const [title,entries,type] of [['待确认',m.pending,'pending'],['自动与已确认',m.terms,'terms'],['手写规则',out.manual,'manual']]){
     const items=Object.entries(entries).filter(([k,v])=>match(k)||match(v.name||v))
     const section=fold(list,title+' · '+items.length)
     section.open=!!q.value||type==='pending'&&!!items.length
@@ -2068,20 +2282,15 @@ async function termManager(chat,data,epoch){
     function draw(){
      for(const [k,v] of items.slice(index,index+30)){
       if(type==='manual'){section.append(make('p','',k+' → '+v));continue}
-      if(type==='vocab'){
-       const field=input(section,v.name+' · '+v.kind+' · '+v.count+' 个事件 · '+Math.round(v.ratio*100)+'%',m.tuning[v.name]??'','number')
-       field.placeholder='自动 · '+v.weight;field.min=0;field.max=3;field.step='.01'
-       field.oninput=()=>{if(field.value==='')delete m.tuning[v.name];else m.tuning[v.name]=Number(field.value)}
-       continue
-      }
       if(type==='pending'){
        section.append(make('p','',k+'　'+(m.terms[k]||'空')+' → '+v))
        row(section,button('采纳',()=>{m.terms[k]=v;delete m.pending[k];render()}),button('忽略',()=>{delete m.pending[k];render()}))
        continue
       }
-      const key='词典>'+k,field=input(section,k,v)
+      const group=fold(section,k+' → '+v)
+      const key='词典>'+k,field=input(group,k,v)
       field.oninput=()=>{m.terms[k]=field.value.trim()}
-      row(section,button(m.locks.includes(key)?'解除锁定':'锁定词条',()=>{m.locks=m.locks.includes(key)?m.locks.filter(x=>x!==key):m.locks.concat(key);render()}),button('移除',()=>{delete m.terms[k];m.locks=m.locks.filter(x=>x!==key);render()}))
+      row(group,button(m.locks.includes(key)?'解除锁定':'锁定词条',()=>{m.locks=m.locks.includes(key)?m.locks.filter(x=>x!==key):m.locks.concat(key);render()}),button('移除',()=>{delete m.terms[k];m.locks=m.locks.filter(x=>x!==key);render()}))
      }
      index+=30
      if(index<items.length)section.append(more)
@@ -2090,7 +2299,8 @@ async function termManager(chat,data,epoch){
     draw()
    }
   }
-  q.oninput=()=>{saveUI('lens',q.value);render()}
+  let debounce
+  q.oninput=()=>{clearTimeout(debounce);debounce=setTimeout(()=>{page=0;saveUI('lens',q.value,chat);render()},160)}
   render()
  }
  panel.ontoggle=()=>{if(panel.open&&!loaded)populate().catch(notify)}
@@ -2116,7 +2326,12 @@ input{background:var(--wash);width:100%;border:1px solid var(--line);padding:.6e
 p{margin:.52em 0 1em}footer{text-align:center;margin:1.6em 0 .5em;letter-spacing:.04em}.status{color:var(--accent)}.tip{color:var(--hint)}.quiet{font-size:.9em;color:var(--low)}
 dialog{font:inherit;line-height:1.6;max-width:min(24em,86vw);color:var(--ink);background:var(--sheet);border:1px solid var(--line);padding:1.3em;border-radius:18px}dialog::backdrop{background:#070c116e}dialog button{margin-left:auto} [hidden]{display:none!important}
 :host{--blue:#315e96;--red:#a63b36;--mark:#f6ddb1}:host([night]){--blue:#a5cbff;--red:#ffaaa5;--mark:#644b27}
-header{z-index:8}main:has(#lib:not([hidden])){padding-top:0;max-width:900px}.sticky{position:sticky;top:var(--height,107px);background:var(--paper);padding:.7em 0;z-index:5}
+header{z-index:8}main:has(#lib:not([hidden])){padding-top:0;max-width:900px}.sticky:has(#sub:empty):has(#tools:empty){display:none}
+#lib .version{display:flex;align-items:center;flex-wrap:wrap;gap:.5em;border-top:1px solid var(--line);padding:.8em 0}
+#lib .version>span{flex:1 1 9em;min-width:0;overflow-wrap:anywhere}
+.version small{display:block;margin-top:.25em}.version .actions{display:flex;gap:.6em;margin-left:auto;padding:0;border:0}
+#lib .version .actions button:last-child{color:var(--hint)}
+.sticky{position:relative;background:var(--paper);padding:.7em 0;z-index:5}
 #sub,.segments{display:flex;gap:4px;padding:4px;border-radius:14px;background:var(--wash);box-shadow:0 0 0 1px var(--line) inset}
 #sub button,.segments button{flex:1;justify-content:center;font-size:.9em;padding:.6em 0;line-height:1.35;color:var(--low)}
 #sub .sel,.segments .sel{background:var(--sheet);color:var(--ink);font-weight:bold;box-shadow:0 1px 4px #0001}
@@ -2199,8 +2414,8 @@ function validate(t,depth=0){if(depth>12)throw Error('表格层级最多 12 层'
   await idleChat(chat)
   if(job){
    if(!st.writable)throw Error('试跑范围未衔接当前进度')
-   if(!await ask('写入表格并推进填表进度？'+(skipTerms?'本次不写入词典。':'')))return
-   await acceptStage(chat,job.id,job.kind,same(d.tree,st.after)?undefined:d.tree,skipTerms)
+   if(!await ask((job.replace?'核对历史填表替换范围？':'写入表格并推进填表进度？')+(skipTerms?'本次不写入词典。':'')))return
+   if(!await acceptStage(chat,job.id,job.kind,same(d.tree,st.after)?undefined:d.tree,skipTerms))return
   }else{
    const meta={...data.meta,locks:[...data.meta.locks.filter(x=>x.startsWith('词典>')),...d.locks.map(p=>p.join('>'))],archive:d.archive}
    await writeTree(chat,data,d.tree,meta)
@@ -2292,7 +2507,7 @@ function paint(typing=false){
  }else{
  const d=state.data;
  body.innerHTML=(state.draft?'<section class="inner"><div class="bar2"><b>有未提交的表格草稿</b>'+B('sub','继续编辑','soft',[0])+'</div></section>':'')+
- '<section class="inner">'+title('版本历史')+'<small>保留最近 12 次保存前的快照，回滚后也可再恢复。</small>'+state.versions.map((v,i)=>'<div class="row"><span>'+v.why+'<small>'+esc(v.at)+'</small></span>'+B('compare','查看差异','soft',[i])+B('restore','回滚','soft',[i])+'</div>').join('')+(!state.versions.length?'<p class="quiet">第一次保存后将在此生成快照。</p>':'')+'</section>'+
+ '<section class="inner">'+title('版本历史')+'<small>保留最近 12 次保存前的快照，回滚后也可再恢复。</small>'+state.versions.map((v,i)=>'<div class="version"><span>'+v.why+'<small>'+esc(v.at)+'</small></span><div class="actions">'+B('compare','查看差异','soft',[i])+B('restore','回滚','soft',[i])+'</div></div>').join('')+(!state.versions.length?'<p class="quiet">第一次保存后将在此生成快照。</p>':'')+'</section>'+
  '<section class="inner">'+title('历史归档')+(d.archive.map((v,i)=>'<div class="row"><span>'+esc(path(v.p))+'</span>'+B('unarchive','恢复','soft',[i])+'</div>').join('')||'<small>归档条目会从常驻表格中移出，仍可在这里恢复。</small>')+'</section>'+
  '<section class="inner">'+title('表格数据')+'<small>导出仅包含已保存表格。导入先进入草稿，保留原有锁定路径。</small><div class="new">'+B('import','导入 JSON')+B('export','导出 JSON')+'</div><input type="file" hidden id="file" accept=".json,application/json"></section>'
  $('#file').onchange=async e=>{try{const f=e.target.files[0];if(!f)return;const tree=JSON.parse(await f.text());validate(tree);state.draft={...cp(state.data),tree};state.q[0]='';raw=false;source=null;editing=null;switchSub(0)}catch(e){toast(e.message)}}
@@ -3173,16 +3388,33 @@ function batchRanges(start,end,size,tail){
  }
  return result
 }
+function replaceNotice(j){
+ const x=j.staged?.replace||j.replace
+ if(!x)return ''
+ const affected=j.kind==='table'?'填表进度将回到 #'+j.end+'，同时移除后续 '+(x.removed.table||0)+' 批填表、'+(x.removed.manual||0)+' 次手动修改和 '+(x.removed.skip_table||0)+' 段跳过记录。可在概览撤销本次调整，后续需手动重跑。':'下一步核对原有引用，确认替换后更新这批切片，后续小总结和进度保留。'
+ return rangeLabel(j.start,j.end)+' 已处理，当前进度 #'+x.until+'。'+affected
+}
 async function acceptStage(chat,id,kind,edited,skipTerms=false){
  if(!same(chat))throw Error('聊天已切换')
+ const j=await rpc('log',{chat,id})
+ if(j.replace&&!await ask(replaceNotice(j)+' 确定继续？'))return false
  await sync()
  if(!same(chat))throw Error('聊天已切换')
- await rpc('acceptTest',{chat,id,edited,skipTerms})
+ const result=await rpc('acceptTest',{chat,id,edited,skipTerms,confirmReplace:j.replace?.id})
+ if(result.review){await show('logs',id);return false}
+ generation++;cache={}
  if(kind==='small')await reconcileHide(chat)
+ const saved=loadUI('trial.'+kind,{},chat)
+ if(saved.advance!==false&&!j.replace&&saved.id===id){
+  delete saved.from;delete saved.end;delete saved.id
+  saveUI('trial.'+kind,saved,chat)
+ }
  feedback(kind==='small'?'小总结已写入，按绑定更新切片向量':'记忆表格已写入，按宏全量注入','success')
+ return true
 }
 function stageReview(parent,chat,j){
- const box=card(parent,'试跑结果 · '+rangeLabel(j.start,j.end),'暂存于本聊天日志。'+(j.staged.writable?'确认后才写入，编辑草稿在本机保留。':'仅衔接当前进度的批次可以写入。'))
+ const box=card(parent,'试跑结果 · '+rangeLabel(j.start,j.end),'暂存于本聊天日志。'+(j.staged.writable?'确认后才写入，编辑草稿在本机保留。':'部分重叠或跨过当前进度，仅可预览。请选择完整历史批次或衔接当前进度。'))
+ if(j.replace)box.append(make('p','warn',replaceNotice(j)))
  const {before,after,writable}=j.staged
  if(before&&j.staged.terms){
   treeEditor(box,chat,null,j)
@@ -3201,8 +3433,9 @@ function stageReview(parent,chat,j){
  if(writable)panel.append(button('恢复试跑原结果',()=>{edit.value=initial;saveUI(draftKey,null,chat)}))
  const accept=button('确认写入',async()=>{
   const edited=edit.value===initial?undefined:before?parseJSON(edit.value):edit.value
-  if(!await ask(before?'写入本批完整表格并推进填表进度？表格由宏全量注入。':'写入本批小总结并推进进度？将按设置连续隐藏正文并为切片建立向量索引。'))return
-  await acceptStage(chat,j.id,j.kind,edited);saveUI(draftKey,null,chat);await show('jobs')
+  if(!await ask(j.replace?'核对历史批次替换范围？':before?'写入本批完整表格并推进填表进度？表格由宏全量注入。':'写入本批小总结并推进进度？将按设置连续隐藏正文并为切片建立向量索引。'))return
+  if(!await acceptStage(chat,j.id,j.kind,edited))return
+  saveUI(draftKey,null,chat);await show('jobs')
  },true)
  accept.disabled=!writable
  stageButtons(box,chat,j,accept)
@@ -3211,49 +3444,88 @@ function stageButtons(box,chat,j,accept){
  row(box,...(accept?[accept]:[]),button('重新试跑',async()=>{
   if(!same(chat)||!await ask('使用原范围和当前配置重新请求？可能计费。'))return
   const id=await start(await sync(),j.kind,j.end,false,null,{...j.options,sandbox:true,from:j.start})
+  saveUI('trial.'+j.kind,{...loadUI('trial.'+j.kind,{},chat),...j.options,from:j.start,end:j.end,id},chat)
   await show('logs',id)
- }),button('丢弃试跑',async()=>{await rpc('discardTest',{chat,id:j.id});saveUI('editor.'+j.id,null,chat);saveUI('draft.'+j.id,null,chat);await show('jobs')}))
+ }),button('丢弃试跑',async()=>{await rpc('discardTest',{chat,id:j.id});const x=loadUI('trial.'+j.kind,{},chat);if(x.id===j.id){delete x.id;saveUI('trial.'+j.kind,x,chat)}saveUI('editor.'+j.id,null,chat);saveUI('draft.'+j.id,null,chat);await show('jobs')}))
 }
+const previews=new Map()
 function trialPanel(s,c,plans,rules,epoch){
- const root=card(main,'请求预览与独立试跑','预览只在酒馆本地组装。试跑时可关闭拾忆面板，请保持酒馆网页运行。返回任务日志可查看和编辑试跑结果，确认后写入。')
+ const root=card(main,'请求预览与独立试跑','预览只在酒馆本地组装。试跑可关闭拾忆面板，请保持酒馆网页运行。结果确认后才写入。')
  const kind=input(root,'试跑任务',loadUI('trialTask','small'),'select',[['small','小总结'],['table','填表']])
  const opts=make('div'),out=make('div')
  root.append(opts,out)
+ let sequence=0
  function draw(){
+  const seq=++sequence,current=()=>seq===sequence&&epoch===pageId
   opts.replaceChildren();out.replaceChildren()
   const k=kind.value,lo=Math.min(s.len,s.until[k]+1),hi=Math.min(s.len,lo+c.period[k]-(lo?1:0))
+  const key='trial.'+k,cacheKey=uiKey(key,s.chat),state=loadUI(key,{},s.chat)
   const fields=make('div','mm-param-grid');opts.append(fields)
-  const from=input(fields,'起始楼',lo,'number'),end=input(fields,'结束楼',hi,'number')
-  const profile=input(opts,'试跑预设','','select',[['','使用任务绑定'],...presetOptions(c,k)])
-  const plan=input(opts,'提示词','','select',[['','使用任务绑定'],...planOptions(plans,k)])
-  const rule=input(opts,'正文正则','','select',[['','使用任务绑定'],['off','不清洗'],['legacy','原有规则'],...rules.presets.map(p=>[p.id,p.name])])
-  const run=async preview=>{
+  const from=input(fields,'起始楼',state.from??lo,'number'),end=input(fields,'结束楼',state.end??hi,'number')
+  const profile=input(opts,'试跑预设',state.profileId,'select',[['','使用任务绑定'],...presetOptions(c,k)])
+  const plan=input(opts,'提示词',state.planId,'select',[['','使用任务绑定'],...planOptions(plans,k)])
+  const rule=input(opts,'正文正则',state.ruleId,'select',[['','使用任务绑定'],['off','不清洗'],['legacy','原有规则'],...rules.presets.map(p=>[p.id,p.name])])
+  const save=()=>saveUI(key,state,s.chat)
+  for(const [name,field] of Object.entries({from,end,profileId:profile,planId:plan,ruleId:rule})){
+   field.oninput=()=>{state[name]=field.value;save()}
+  }
+  switchRow(opts,'成功写入后自动推进楼层',state.advance!==false).onToggle=v=>{state.advance=v;save()}
+  function display(r){
+   const box=fold(out,'上次请求预览 · '+rangeLabel(r.start,r.end))
+   box.open=state.open!==false
+   box.ontoggle=()=>{if(current()&&box.isConnected){state.open=box.open;save()}}
+   box.append(make('p','',r.model+' · '+r.plan+' · 纳入 '+r.included.length+' 楼，排除 '+(r.end-r.start+1-r.included.length)+' 楼。清洗前后 '+r.before+' → '+r.after+' 字，完整提示词约 '+tokenCount(r.prompt)+' Token（粗估）'),make('pre','',r.prompt))
+   fold(box,'请求参数与实际楼号').append(make('pre','',fmt({楼号:r.included,参数:r.params,请求:r.body})))
+  }
+  const jobBox=make('div')
+  const old=previews.get(cacheKey)
+  if(old)display(old)
+  out.append(jobBox)
+  let watch=0
+  async function resume(id){
+   const cycle=++watch
+   const progress=make('p'),raw=make('pre')
+   jobBox.replaceChildren(progress,raw)
+   try{
+    while(current()&&cycle===watch){
+     const j=await rpc('log',{chat:s.chat,id,brief:true})
+     if(!current()||cycle!==watch)return
+     progress.textContent=stageText(j)
+     raw.textContent=j.output||j.error||''
+     if(!['browser','running'].includes(j.status)){
+      if(j.status==='staged'){raw.remove();stageReview(jobBox,s.chat,j)}
+      else jobBox.append(button('查看任务日志',()=>show('logs',id)))
+      return
+     }
+     await sleep(900)
+    }
+   }catch(e){progress.textContent=e.message}
+  }
+  if(state.id)void resume(state.id)
+  async function run(preview){
    if(!same(s.chat))throw Error('请刷新聊天')
    const a=from.valueAsNumber,b=end.valueAsNumber
    if(!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<a||b>s.len)throw Error('请检查楼层范围')
    const options={preview,sandbox:true,from:a,profileId:profile.value,planId:plan.value,ruleId:rule.value}
-   const progress=make('p','','正在准备…'),raw=make('pre')
-   out.replaceChildren(progress,raw)
+   Object.assign(state,{...options,end:b});save()
+   const progress=make('p','','正在准备…');out.prepend(progress)
    try{
     const r=await start(await sync(),k,b,false,null,options)
     if(preview){
-     const chars=r.prompt.length,cjk=(r.prompt.match(/[\u3000-\u9fff]/g)||[]).length
-     progress.textContent=r.model+' · '+r.plan+'\n纳入 '+r.included.length+' 楼，排除 '+(b-a+1-r.included.length)+' 楼。清洗前后 '+r.before+' → '+r.after+' 字，完整提示词约 '+Math.ceil(cjk+(chars-cjk)/4)+' Token（粗估）'
-     raw.textContent=r.prompt
-     fold(out,'请求参数与实际楼号').append(make('pre','',fmt({楼号:r.included,请求:r.body})))
+     if(previews.size>=8)previews.delete(previews.keys().next().value)
+     previews.set(cacheKey,{...r,start:a,end:b})
+     state.open=true;save()
+     if(current())draw()
     }else{
-     const j=await waitJob(s.chat,r,j=>{
-      progress.textContent='试跑中 · '+Math.round((Date.now()-j.at)/1000)+' 秒'
-      raw.textContent=j.output||fmt(j.preview)
-     })
-     if(epoch!==pageId)return
-     progress.textContent='耗时 '+(j.ms??Date.now()-j.at)+' ms'+(j.first!=null?' · 首字 '+j.first+' ms':'')+(j.usage?' · '+fmt(j.usage):'')
-     raw.textContent=j.output
-     saveUI('pane.jobs','logs',s.chat);saveUI('log',j.id,s.chat);saveUI('tab','logs',s.chat);stageReview(out,s.chat,j)
+     state.id=r;save();saveUI('log',r,s.chat)
+     progress.remove();if(current())await resume(r)
     }
-   }catch(e){progress.textContent=e.message;throw e}
+   }finally{progress.remove()}
   }
-  row(opts,button('预览请求',()=>run(true)),button('独立试跑',()=>run(false),true))
+  row(opts,button('预览请求',()=>run(true)),button('独立试跑',()=>run(false),true),button('恢复默认',()=>{
+   const id=state.id
+   saveUI(key,id?{id}:null,s.chat);previews.delete(cacheKey);draw()
+  }))
  }
  kind.onchange=()=>{saveUI('trialTask',kind.value);draw()};draw()
 }
@@ -3327,7 +3599,7 @@ async function jobsPanel(s,c,epoch){
      if(state.until[k]+1!==from||state.len<end)throw Error('进度或楼层已改变，请刷新')
      q.now[k]=jobNames[k]+' #'+from+'–'+end
      const id=await start(state,k,end,false,null,{from,profileId:data[k].profileId,planId:data[k].planId})
-     await waitJob(chat,id)
+     await waitJob(chat,id,j=>{q.now[k]=jobNames[k]+' #'+from+'–'+end+' · '+stageText(j)})
      q.done++;delete q.now[k]
      if(q.done<q.total){
       const until=Date.now()+data[k].delay*1000
