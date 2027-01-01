@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.16',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.17',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -1421,6 +1421,7 @@ function modelPicker(remote,kind,url,key,model,p){
 }
 
 function settings(c,admin){
+ entrySettings(main)
  const profiles=ctx().extensionSettings?.connectionManager?.profiles||[]
  const form=card(main,'连接中心','密钥保存在酒馆用户目录。外部接口接收相应的正文或向量化文本。请使用可信接口。'+(admin?'':' 非管理员限用酒馆连接。'))
  const list=make('div'),refs=[]
@@ -1804,7 +1805,7 @@ function scoreEditor(parent,official,seed,onChange){
   }
   for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','切片上限',100,1],['tokenLimit','Token 预算',1000000,1],['floor','保底事件',25,1],['peopleLimit','人物保底上限',25,1]])slider(body,label,o,k,max,step,start[k])
   for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询'],['common','通用中文词典']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
-  body.append(make('small','','事件与每条细节各占一个切片，按最终 YAML 估算 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
+  body.append(make('small','','向量相似度低于设定值时逐渐降低贡献。事件与每条细节各占一个切片，按最终 YAML 估算 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
   for(const k of ['E','D']){
    const d=fold(body,(k==='E'?'事件':'细节')+'通道权重'),w=o.weights[k],bar=make('div','mm-stack'),ratio=make('p')
    d.append(bar,ratio)
@@ -1832,15 +1833,25 @@ function explainScore(parent,r,e){
  if(e.coverageBonus||e.consensus||e.adjustment)notes.append(make('p','','主题覆盖 +'+num(e.coverageBonus||0)+'　通道一致 +'+num(e.consensus||0)+'　语境 '+num(e.adjustment||0)))
  if(e.note)notes.append(make('p','',e.note))
  if(e.intent)notes.append(make('b','mm-good','覆盖问题 '+e.intent+' · '+r.parts[e.intent-1]))
- for(const [name,values] of [['命中',e.hits],['标签',e.evidence],['扩展命中',e.related]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
- const kinds=e.parent?'D':'E',actual=r.effective?.[kinds]
+ for(const [name,values] of [['命中',e.hits],['标签',e.evidence],['扩展命中',e.related],['语境线索',e.clues]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
+ const kinds=e.parent?'D':'E',actual=e.actual??r.effective?.[kinds]
+ if(e.combined!=null)notes.prepend(make('p','mm-good','基础检索 '+num(e.base)+'　综合相关性 '+num(e.combined)+'　最终入选评分 '+num(e.final??e.score)))
  for(const [i,name] of channelNames.entries()){
   const v=e.raw?.[name]
   const line=make('div','mm-stat')
   line.append(make('span','',name),make('span','',actual?.[i]===0?(r.opts?.weights?.[kinds]?.[i]===0?'未启用':'本轮无贡献'):v?v[0]+' · 第 '+v[1]+' 名':'未命中'),make('b','',actual?actual[i].toFixed(1)+'%':''))
   notes.append(line)
+  const trace=e.traces?.[name]
+  if(trace){
+   const position=(value,rank)=>num(value)+(rank?' · 第 '+rank+' 名':'')
+   notes.append(make('small','','完整 '+position(trace.full,trace.fullRank)+(trace.focus==null?'':'　去人物 '+position(trace.focus,trace.focusRank))+(trace.attenuation<1?'　衰减后保留 '+num(trace.attenuation*100)+'%':'')))
+  }
  }
- notes.append(make('p','','基础 '+num(e.base)+'　直接 '+num(e.direct)+'　扩散 '+num(e.graph)+'　反馈 '+num(e.prf)),make('p','','去除人物后相似度　'+num(e.semantic)),make('p','','冲突扣分 '+num(e.penalty)+'　去重扣分 '+num(e.deduction??0)))
+ if(e.combined!=null){
+  if(e.proofScore!=null)notes.append(make('p','','事件与命中细节一起入选时按 '+num(e.proofScore)+' 分参与排序'))
+  notes.append(make('p','','直接 '+num(e.direct)+'　语义保底分 '+num(e.semanticFloor)+'　细节支持 +'+num(e.detailGain||0)),
+   make('p','','扩散 +'+num(e.graph)+'　反馈 +'+num(e.feedbackBonus)+'　冲突 −'+num(e.penalty)+'　去重 −'+num(e.deduction||0)))
+ }else notes.append(make('p','','基础 '+num(e.base)+'　直接 '+num(e.direct)+'　扩散 '+num(e.graph)+'　反馈 '+num(e.prf)),make('p','','去除人物后相似度　'+num(e.semantic)),make('p','','冲突扣分 '+num(e.penalty)+'　去重扣分 '+num(e.deduction??0)))
  if(e.path)notes.append(make('p','','扩散路径　'+e.path.map(id=>r.paths?.[id]||'关联切片').join(' → ')))
  rawPanel(notes,'原始评分数据',e)
  parent.append(notes)
@@ -1864,7 +1875,7 @@ function rankPanel(parent,r,base){
  if(r.topics?.length)steps.append(make('p','','本地主题　'+r.topics.join(' ／ ')))
  for(const [i,t] of (r.parts||[]).entries())steps.append(make('p','','问题 '+(i+1)+'　'+t))
  if(r.extra?.length)fold(steps,'词典扩展 · '+r.extra.length).append(...r.extra.map(x=>make('p','',x.source+' · '+(x.type==='ACTION'?'动作':'概念')+'　'+x.from+' → '+x.to)))
- for(const [type,w] of Object.entries(r.effective||{}))steps.append(make('p','',(type==='E'?'事件':'细节')+'实际权重　'+w.map((v,i)=>channelNames[i]+' '+v.toFixed(1)+'%').join(' · ')))
+ for(const [type,w] of Object.entries(r.effective||{}))steps.append(make('p','',(type==='E'?'事件':'细节')+'查询权重　'+w.map((v,i)=>channelNames[i]+' '+v.toFixed(1)+'%').join(' · ')))
  if(r.times)steps.append(make('small','',Object.entries(r.times).map(([k,n])=>k+' '+n.toFixed(1)+' ms').join(' · ')))
  fold(info,'召回宏预览').append(make('pre','',r.yaml||'没有入选事件'))
  const hits=card(parent,'事件排名'),filters=make('div','mm-sub'),list=make('div')
@@ -2060,6 +2071,93 @@ async function logs(chat,epoch,selectedJob,c){
  }
  await pick(selectedJob||arr.find(j=>j.id===loadUI('log',null,chat))?.id||arr.find(j=>j.status==='review')?.id||arr[0].id)
 }
+let floating
+function entryPrefs(){
+ const p=loadUI('entry',{},'global')
+ const float=p?.float===true
+ return {wand:!float||p?.wand!==false,float}
+}
+function entrySettings(parent){
+ const area=card(parent,'拾忆入口','本机立即生效，至少保留一个入口。长按或直接拖动书本即可调整位置，松手后自动靠边。')
+ for(const [key,name] of [['wand','魔棒入口'],['float','悬浮窗入口']]){
+  switchRow(area,name,entryPrefs()[key]).onToggle=value=>{
+   const next={...entryPrefs(),[key]:value}
+   if(!next.wand&&!next.float){feedback('请至少保留一个入口','warning');return false}
+   saveUI('entry',next,'global')
+   refreshEntries()
+  }
+ }
+}
+function openMemoir(){feedback('打开拾忆');return show(loadUI('tab','overview',uiId()))}
+function refreshEntries(){
+ const p=entryPrefs()
+ const wand=document.querySelector('#st-memoir-wand')
+ if(wand)wand.hidden=!p.wand
+ if(p.float&&!floating)floating=makeFloating()
+ if(floating){
+  floating.el.hidden=!p.float
+  if(p.float)floating.snap()
+ }
+}
+function makeFloating(){
+ const el=make('button')
+ el.id='st-memoir-float';el.type='button';el.title='拾忆'
+ el.setAttribute('aria-label','打开拾忆')
+ el.dataset.tone=win.dataset.tone||loadUI('tone','light','global')
+ el.append(icon('book'));panelMount.append(el)
+ let drag,blockClick=false,tapped=false
+ const viewport=globalThis.visualViewport
+ const bounds=()=>{
+  const x=viewport?.offsetLeft||0,y=viewport?.offsetTop||0
+  const w=viewport?.width||innerWidth,h=viewport?.height||innerHeight
+  return {x:x+6,y:y+8,w:Math.max(0,w-56),h:Math.max(0,h-60)}
+ }
+ const clamp=(v,max)=>Math.max(0,Math.min(max,v))
+ function place(x,y){el.style.left=x+'px';el.style.top=y+'px'}
+ function snap(){
+  if(el.hidden||drag)return
+  const b=bounds(),p=loadUI('floatPosition',{},'global')
+  place(b.x+(p?.left?0:b.w),b.y+b.h*(Number.isFinite(p?.y)?clamp(p.y,1):.62))
+ }
+ el.addEventListener('pointerdown',e=>{
+  if(e.button!==0||!e.isPrimary||drag)return
+  blockClick=tapped=false
+  const r=el.getBoundingClientRect()
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,l:r.left,t:r.top}
+  el.setPointerCapture(e.pointerId)
+ })
+ el.addEventListener('pointermove',e=>{
+  if(drag?.id!==e.pointerId)return
+  const dx=e.clientX-drag.x,dy=e.clientY-drag.y
+  if(!blockClick&&Math.hypot(dx,dy)<6)return
+  blockClick=true
+  const b=bounds()
+  place(b.x+clamp(drag.l+dx-b.x,b.w),b.y+clamp(drag.t+dy-b.y,b.h))
+ })
+ function finish(e){
+  if(drag?.id!==e.pointerId)return
+  tapped=e.type==='pointerup'&&e.pointerType==='touch'&&!blockClick
+  drag=null
+  if(blockClick&&e.type==='pointerup'){
+   const r=el.getBoundingClientRect(),b=bounds()
+   saveUI('floatPosition',{left:r.left<b.x+b.w/2,y:clamp((r.top-b.y)/(b.h||1),1)},'global')
+  }
+  snap()
+ }
+ for(const type of ['pointerup','pointercancel','lostpointercapture'])el.addEventListener(type,finish)
+ // WebViews can suppress the click immediately following a drag.
+ el.addEventListener('touchend',e=>{
+  if(e.cancelable)e.preventDefault()
+  if(tapped&&!e.touches.length){tapped=false;blockClick=true;void openMemoir()}
+ },{passive:false})
+ el.oncontextmenu=e=>e.preventDefault()
+ el.onclick=e=>{if(!blockClick||!e.detail)void openMemoir();blockClick=false}
+ globalThis.addEventListener('resize',snap)
+ viewport?.addEventListener('resize',snap)
+ viewport?.addEventListener('scroll',snap)
+ return {el,snap}
+}
+
 function install(){
  void recoverJobs()
  const c=ctx()
@@ -2112,11 +2210,13 @@ function install(){
   open.tabIndex=0
   open.setAttribute('role','button')
   open.append(make('div','fa-solid fa-book-open extensionsMenuExtensionButton'),make('span','','拾忆'))
-  open.onclick=()=>{feedback('打开拾忆');return show(loadUI('tab','overview',uiId()))}
+  open.onclick=openMemoir
+  open.hidden=!entryPrefs().wand
   open.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();open.click()}}
   host.append(open)
   return true
  }
+ refreshEntries()
  if(!mount()){
   const watcher=new MutationObserver(()=>{if(mount())watcher.disconnect()})
   watcher.observe(document.body,{childList:true,subtree:true})
@@ -2191,6 +2291,7 @@ function clearUI(){
 function setTone(tone){
  const dark=tone==='dark'
  win.dataset.tone=dark?'dark':'light'
+ if(floating)floating.el.dataset.tone=win.dataset.tone
  const el=head.querySelector?.('.mm-theme')
  if(el){
   el.replaceChildren(icon(dark?'sun':'moon'));el.setAttribute('aria-label',dark?'切换日间主题':'切换夜间主题')
@@ -3313,6 +3414,7 @@ async function sitePanel(c,admin,scopes,epoch){
   }
  }
  function advanced(){
+  entrySettings(box)
   const root=card(box,'检索与保护','在这里设置评分参数、全局词典和表格保护字段。')
   const locks=input(root,'锁定路径 · 每行一条',c.locks.join('\n'),'area')
   locks.oninput=()=>{c.locks=locks.value.split('\n').filter(Boolean);dirty('more:locks')}
@@ -3456,7 +3558,69 @@ function stageButtons(box,chat,j,accept){
 }
 // Keep Memoir styles isolated. Project the two legacy overlays into the active
 // modal so their original light-DOM styles and document listeners still work.
+// Chromium retargets user-made shadow selections to a collapsed range at
+// the host. Project only readable text, keeping controls and CSS isolated.
+function projectText(host){
+ const live=new Map()
+ let uid=0
+ const selector='p,pre,small,.mm-rank>span'
+ function project(el){
+  if(!el.matches(selector)||el.closest('button,label,[aria-hidden=true]')||
+     el.childNodes.length!==1||el.firstChild.nodeType!==Node.TEXT_NODE||!el.textContent.trim())return
+  const slot=make('slot'),text=make('span','mm-reading')
+  slot.name=text.slot='mm-read-'+(++uid)
+  // Keep textContent available to the panel's own readers and export actions.
+  slot.append(el.firstChild)
+  text.textContent=slot.textContent
+  el.append(slot)
+  host.append(text)
+  live.set(el,{slot,text})
+ }
+ const observer=new MutationObserver(records=>{
+  for(const [el,{slot,text}] of live)if(!main.contains(el)||!el.contains(slot)){
+   text.remove();live.delete(el)
+   if(el.contains(slot))slot.replaceWith(...slot.childNodes)
+  }
+  for(const {target,addedNodes} of records){
+   if(!main.contains(target))continue
+   if(addedNodes.length&&target.matches(selector))project(target)
+   for(const node of addedNodes)if(node.nodeType===1&&node.localName!=='slot'&&main.contains(node)){
+    project(node);node.querySelectorAll(selector).forEach(project)
+   }
+  }
+ })
+ observer.observe(main,{childList:true,subtree:true})
+ // Some WebViews leave only a caret after a stationary long press. Prefer
+ // native handles. Recover a word only if the browser made no selection.
+ let hold
+ function cancel(){clearTimeout(hold);hold=undefined}
+ host.addEventListener('touchstart',e=>{
+  cancel()
+  const text=e.target.closest?.('.mm-reading')
+  if(!text||e.touches.length!==1||!window.getSelection()?.isCollapsed)return
+  const {clientX:x,clientY:y}=e.touches[0]
+  hold=setTimeout(()=>{
+   const sel=window.getSelection()
+   if(!win.open||!text.isConnected||!sel?.isCollapsed)return
+   const pos=document.caretPositionFromPoint?.(x,y)
+   const range=pos?null:document.caretRangeFromPoint?.(x,y)
+   const node=pos?.offsetNode??range?.startContainer,offset=pos?.offset??range?.startOffset
+   if(node!==text.firstChild||!node?.length)return
+   if(!Intl.Segmenter)return
+   const word=new Intl.Segmenter('zh',{granularity:'word'}).segment(node.data).containing(Math.min(node.length-1,offset))
+   if(!word?.segment.trim())return
+   const r=document.createRange()
+   r.setStart(node,word.index);r.setEnd(node,word.index+word.segment.length)
+   if(![...r.getClientRects()].some(b=>x>=b.left-2&&x<=b.right+2&&y>=b.top-2&&y<=b.bottom+2))return
+   sel.removeAllRanges();sel.addRange(r)
+  },650)
+ },{passive:true})
+ for(const event of ['touchmove','touchcancel','touchend'])host.addEventListener(event,cancel,{passive:true})
+ main.addEventListener('scroll',cancel,true)
+}
+
 function installCompanions(host,root){
+ projectText(host)
  const slot=make('slot')
  slot.name='memoir-tools'
  win.append(slot)

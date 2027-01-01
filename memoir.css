@@ -250,3 +250,22 @@ body.st-memoir-open{overflow:hidden}
 #st-memoir-panel .mm-copy-item button{width:auto;padding-inline:14px}
 .mm-shell>dialog[slot=memoir-tools]>#th-range-picker{pointer-events:auto}
 .mm-shell>dialog[slot=memoir-tools]>.sw-toolbox{pointer-events:auto}
+
+/* Keep projected text selectable even with a global mobile theme. */
+.mm-shell>.mm-reading {
+ all:unset!important;display:inline!important;white-space:inherit!important;
+ -webkit-user-select:text!important;user-select:text!important;cursor:text!important;
+ -webkit-touch-callout:default!important;overflow-wrap:inherit!important
+}
+#st-memoir-panel :is(pre,p,small,.mm-rank>span,slot,input,textarea){-webkit-user-select:text;user-select:text}
+
+#st-memoir-wand[hidden],#st-memoir-float[hidden]{display:none!important}
+#st-memoir-float {
+ all:initial;box-sizing:border-box;position:fixed;z-index:10050;display:grid;place-items:center;
+ width:44px;height:44px;border-radius:50%;border:1px solid #28635430;
+ background:#fffef9;color:#286354;box-shadow:0 2px 10px #17271e24;
+ touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer
+}
+#st-memoir-float[data-tone=dark]{background:#181d21;color:#abdbd7;border-color:#abdbd740}
+#st-memoir-float:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+#st-memoir-float .mm-icon,#st-memoir-float svg{display:block;width:23px;height:23px;pointer-events:none}
