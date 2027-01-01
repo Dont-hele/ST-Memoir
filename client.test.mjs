@@ -588,3 +588,16 @@ test('native confirmation honors cancellation and escapes titles; duplicate taps
  assert.equal(count,1)
  assert.equal(b.disabled,false)
 })
+
+test('Alpha 14 restores only the selected chat and keeps theme global without resetting defaults',()=>{
+ const {env}=fixture()
+ const read=code=>vm.runInContext(code,env)
+ read("saveUI('tab','manage','a');saveUI('tab','logs','b');saveUI('tone','dark','global')")
+ assert.equal(read("loadUI('tab','overview','b')"),'logs')
+ assert.equal(read("loadUI('tab','overview','a')"),'manage')
+ assert.equal(read("loadUI('tab','overview','c')"),'overview')
+ assert.equal(read("loadUI('tone','light','global')"),'dark')
+ assert.equal(read("scoring({limit:0,budget:1}).limit"),0)
+ assert.equal(read("scoring({budget:1}).budget"),undefined)
+ assert.equal(read("sourceLabel({batchSource:true,floors:[2,4,6],range:[0,7]})"),'批次 #0–7 · 3 条来源')
+})
