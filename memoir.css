@@ -243,3 +243,10 @@ body.st-memoir-open{overflow:hidden}
 #st-memoir-panel .mm-explain .mm-fold{margin:0}
 #st-memoir-panel .mm-fold>.mm-fold{padding-inline:.4em}
 #st-memoir-panel .mm-fold>.mm-fold>summary{color:var(--ink)}
+
+#st-memoir-panel .mm-copy-actions,#st-memoir-panel .mm-copy-item{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}
+#st-memoir-panel .mm-copy-actions button{flex:1 1 8em}
+#st-memoir-panel .mm-copy-item{justify-content:space-between;color:var(--dim);font-size:.94em}
+#st-memoir-panel .mm-copy-item button{width:auto;padding-inline:14px}
+.mm-shell>dialog[slot=memoir-tools]>#th-range-picker{pointer-events:auto}
+.mm-shell>dialog[slot=memoir-tools]>.sw-toolbox{pointer-events:auto}

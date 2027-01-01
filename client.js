@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.15',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.16',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -828,7 +828,7 @@ function overview(s,m,config,ver){
   }
   return el
  }
- toggle('memoirOn','启用召回','生成前检索相关往事，最多 25 个事件')
+ toggle('memoirOn','启用召回','生成前检索相关往事，事件和细节共用预算')
  const hide=toggle('memoirHide','从 #0 连续隐藏原文',s.nativeHide?'独立于召回，写入酒馆原生隐藏状态':'启用召回后生效',s.nativeHide?'将按小总结进度从 #0 连续隐藏酒馆原文。可在正文隐藏管理中恢复。':'确认启用？')
  const keepBox=make('div','mm-keep')
  const keep=input(keepBox,'保留进度末尾正文（楼）',keepCount(m),'number')
@@ -1497,7 +1497,7 @@ function settings(c,admin){
  const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
- const options=input(more,'评分参数 · 最多 25 个事件',fmt({min:42,detail:46,sim:.35,limit:25,floor:3,common:true,graph:true,prf:true,weights:defaults,...c.options}),'area')
+ const options=input(more,'评分参数 · 事件和细节共用预算',fmt({min:42,detail:46,sim:.35,limit:25,tokenLimit:4000,peopleLimit:2,floor:3,common:true,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
   const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:{...c.overrides},options:parseJSON(options.value)}
   for(const k in selects){
@@ -1756,7 +1756,7 @@ function reviewRedo(parent,chat,j){
 }
 function scoring(o={}){
  const {budget,...rest}=o
- return {min:42,detail:46,sim:.35,limit:25,floor:3,common:true,graph:true,prf:true,dual:true,...rest,weights:{...defaults,...rest.weights}}
+ return {min:42,detail:46,sim:.35,limit:25,tokenLimit:4000,peopleLimit:2,floor:3,common:true,graph:true,prf:true,dual:true,...rest,weights:{...defaults,...rest.weights}}
 }
 function scoreEditor(parent,official,seed,onChange){
  const body=make('div','mm-score'),notice=make('p','warn')
@@ -1775,7 +1775,7 @@ function scoreEditor(parent,official,seed,onChange){
    const a=x.weights[k]
    if(!Array.isArray(a)||a.length!==4||!a.some(v=>v>0)||a.some(v=>!Number.isFinite(v)||v<0))throw Error('每组需要四个非负权重，不能全部为零')
   }
-  for(const k of ['min','detail','sim','limit','floor'])if(!Number.isFinite(x[k])||x[k]<0||x[k]>({sim:1,limit:25,floor:25}[k]??100)||['limit','floor'].includes(k)&&!Number.isInteger(x[k]))throw Error('请检查各项范围，事件上限为 0–25 的整数')
+  for(const k of ['min','detail','sim','limit','floor','tokenLimit','peopleLimit'])if(!Number.isFinite(x[k])||x[k]<0||x[k]>({sim:1,limit:100,floor:25,tokenLimit:1000000,peopleLimit:25}[k]??100)||['limit','floor','tokenLimit','peopleLimit'].includes(k)&&!Number.isInteger(x[k]))throw Error('请检查各项范围，切片上限为 0–100，预算和保底需为非负整数')
   for(const k of ['prf','graph','dual','common'])if(typeof x[k]!=='boolean')throw Error('请检查评分开关')
   return x
  }
@@ -1797,13 +1797,14 @@ function scoreEditor(parent,official,seed,onChange){
     }
     field.onblur=()=>{field.value=a[k]}
    }
+   if(k==='tokenLimit'){range.max=16000;range.step=100}
    const reset=button('重置',()=>set(d))
    reset.setAttribute('aria-label','重置'+label)
    line.append(name,range,num,reset);root.append(line)
   }
-  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','事件上限',25,1],['floor','保底事件',25,1]])slider(body,label,o,k,max,step,start[k])
+  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','切片上限',100,1],['tokenLimit','Token 预算',1000000,1],['floor','保底事件',25,1],['peopleLimit','人物保底上限',25,1]])slider(body,label,o,k,max,step,start[k])
   for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询'],['common','通用中文词典']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
-  body.append(make('small','','保底只补足正分事件，最多取事件上限，设为 0 可关闭。细节仍需通过独立阈值。'))
+  body.append(make('small','','事件与每条细节各占一个切片，按最终 YAML 估算 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
   for(const k of ['E','D']){
    const d=fold(body,(k==='E'?'事件':'细节')+'通道权重'),w=o.weights[k],bar=make('div','mm-stack'),ratio=make('p')
    d.append(bar,ratio)
@@ -1828,6 +1829,8 @@ const channelNames=['Tag 向量','Tag BM25','正文向量','正文 BM25']
 function explainScore(parent,r,e){
  const num=x=>x==null?'未使用':Number(x).toFixed(2)
  const notes=make('div','mm-explain')
+ if(e.coverageBonus||e.consensus||e.adjustment)notes.append(make('p','','主题覆盖 +'+num(e.coverageBonus||0)+'　通道一致 +'+num(e.consensus||0)+'　语境 '+num(e.adjustment||0)))
+ if(e.note)notes.append(make('p','',e.note))
  if(e.intent)notes.append(make('b','mm-good','覆盖问题 '+e.intent+' · '+r.parts[e.intent-1]))
  for(const [name,values] of [['命中',e.hits],['标签',e.evidence],['扩展命中',e.related]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
  const kinds=e.parent?'D':'E',actual=r.effective?.[kinds]
@@ -1850,6 +1853,7 @@ function rankPanel(parent,r,base){
  const n=x=>x.chosen.reduce((s,e)=>s+e.details.length,0),delta=x=>(x>0?'+':'')+x
  const info=card(parent,'入选 '+r.chosen.length+' 个事件 · '+n(r)+' 条细节',r.query+' · '+(r.ms!=null?r.ms+' ms · ':'')+(r.vector===false?'关键词与结构化检索':r.dual?'双查询向量':r.vector?'使用查询向量':'召回记录'))
  info.append(make('p','',(r.events!=null?'记忆库 '+r.events+' 个事件 · '+r.details+' 条细节 · ':'')+'候选 '+r.candidateCount+' 条 · YAML 约 '+tokenCount(r.yaml)+' Token'))
+ if(r.budget)info.append(make('small','','切片 '+r.budget.slices+' / '+r.budget.limit+'　·　预计 Token '+r.budget.tokens+' / '+r.budget.tokenLimit))
  if(r!==base)info.append(make('p','','相较首次结果　事件 '+delta(r.chosen.length-base.chosen.length)+'　细节 '+delta(n(r)-n(base))+'　Token '+delta(tokenCount(r.yaml)-tokenCount(base.yaml))))
  if(r.warning)info.append(make('p','warn',r.warning))
  const count=r.chosen.filter(x=>x.fallback).length
@@ -1857,6 +1861,7 @@ function rankPanel(parent,r,base){
  const steps=fold(info,'检索过程')
  if(r.people?.length)steps.append(make('p','','人物　'+r.people.join('、')))
  if(r.focus)steps.append(make('p','','去除人物后的查询　'+r.focus))
+ if(r.topics?.length)steps.append(make('p','','本地主题　'+r.topics.join(' ／ ')))
  for(const [i,t] of (r.parts||[]).entries())steps.append(make('p','','问题 '+(i+1)+'　'+t))
  if(r.extra?.length)fold(steps,'词典扩展 · '+r.extra.length).append(...r.extra.map(x=>make('p','',x.source+' · '+(x.type==='ACTION'?'动作':'概念')+'　'+x.from+' → '+x.to)))
  for(const [type,w] of Object.entries(r.effective||{}))steps.append(make('p','',(type==='E'?'事件':'细节')+'实际权重　'+w.map((v,i)=>channelNames[i]+' '+v.toFixed(1)+'%').join(' · ')))
@@ -2044,7 +2049,7 @@ async function logs(chat,epoch,selectedJob,c){
    const raw=make('details');raw.append(make('summary','','清洗前的模型返回'),make('pre','',j.originalOutput));detail.append(raw)
   }
   const edit=input(detail,'模型返回',j.output,'area');edit.readOnly=!kinds.includes(j.kind)||!['failed','interrupted'].includes(j.status)
-  const req=make('details');req.append(make('summary','','完整提示词'),make('pre','',j.prompt));detail.append(req)
+  const req=make('details');req.append(make('summary','','完整提示词'),button('复制完整请求',()=>copyMemoir(j.prompt)),make('pre','',j.prompt));detail.append(req)
   if(!edit.readOnly)detail.append(button('重新解析并提交',async()=>{await rpc('repair',{chat,id,text:edit.value});if(j.kind==='small'&&!j.sandbox&&!j.redo)await reconcileHide(chat);await show('logs',id)},true))
   detail.append(button('导出日志',()=>download(j,'Memoir-Log')))
 
@@ -2094,6 +2099,7 @@ function install(){
   style.removeAttribute('id')
   panelMount.append(style)
   document.body.append(host)
+  installCompanions(host,panelMount)
  }
  panelMount.append(win)
  // The wand is rendered asynchronously in some SillyTavern builds.
@@ -3448,6 +3454,164 @@ function stageButtons(box,chat,j,accept){
   await show('logs',id)
  }),button('丢弃试跑',async()=>{await rpc('discardTest',{chat,id:j.id});const x=loadUI('trial.'+j.kind,{},chat);if(x.id===j.id){delete x.id;saveUI('trial.'+j.kind,x,chat)}saveUI('editor.'+j.id,null,chat);saveUI('draft.'+j.id,null,chat);await show('jobs')}))
 }
+// Keep Memoir styles isolated. Project the two legacy overlays into the active
+// modal so their original light-DOM styles and document listeners still work.
+function installCompanions(host,root){
+ const slot=make('slot')
+ slot.name='memoir-tools'
+ win.append(slot)
+ const layer=make('dialog')
+ layer.slot=slot.name
+ layer.open=true
+ layer.setAttribute('role','presentation')
+ layer.style.cssText='all:initial!important;display:block!important;position:fixed!important;inset:0!important;width:100%!important;height:100%!important;pointer-events:none!important;overflow:visible!important;z-index:2147483646!important;color:inherit!important;font:inherit!important'
+ // Suiwen acts on pointerup and may remove itself before the WebView's
+ // synthetic click. Suppress that click before it reaches a button beneath.
+ layer.addEventListener('touchstart',e=>{
+  if(e.target.closest('#th-range-picker'))e.preventDefault()
+ },{capture:true,passive:false})
+ let menu,anchor,proxy,picker,origin,innerSlot
+ const nestedObserver=new MutationObserver(reconcile)
+ function mount(surface){
+  // Forward the slot once more when the tree editor opens its own modal.
+  if(surface!==win){
+   innerSlot=make('slot');innerSlot.name='memoir-forward'
+   surface.append(innerSlot)
+   slot.slot=innerSlot.name
+   surface.getRootNode().host.append(slot)
+   nestedObserver.observe(surface,{attributes:true,attributeFilter:['open'],subtree:true,childList:true})
+  }
+  if(!layer.isConnected)host.append(layer)
+ }
+ const reset=()=>{
+  menu?.remove();proxy?.remove()
+  menu=anchor=proxy=null
+  if(innerSlot){
+   nestedObserver.disconnect();innerSlot.remove();innerSlot=null
+   slot.removeAttribute('slot');win.append(slot)
+  }
+  if(!layer.childElementCount)layer.remove()
+ }
+ function reconcile(){
+  if(!win.open){
+   reset()
+   if(picker?.parentElement===layer)(origin?.isConnected&&origin!==win?origin:document.body).append(picker)
+   picker=origin=null;layer.remove()
+   return
+  }
+  // Suiwen mounts on body or on the closest dialog depending on the selection.
+  const p=document.getElementById('th-range-picker')||win.querySelector('#th-range-picker')
+  if(p&&p.parentElement!==layer&&(p.parentElement===document.body||p.parentElement===win)){
+   if(!layer.isConnected)mount(win)
+   origin=p.parentElement;picker=p;layer.append(p)
+  }
+  if(menu&&(!menu.isConnected||innerSlot&&!innerSlot.closest('dialog[open]')||!anchor.isConnected||anchor.matches(':disabled')||!anchor.getClientRects().length))reset()
+ }
+ const observer=new MutationObserver(reconcile)
+ function watch(){
+  observer.disconnect()
+  if(win.open){
+   observer.observe(document.body,{childList:true})
+   observer.observe(win,{childList:true,subtree:true,attributes:true,attributeFilter:['disabled','hidden']})
+   observer.observe(layer,{childList:true})
+  }
+  reconcile()
+ }
+ new MutationObserver(watch).observe(win,{attributes:true,attributeFilter:['open']})
+ // The original dropdown listener reads event.target.closest('select'). A
+ // short-lived proxy provides the exact options, including duplicate values.
+ function forward(e){
+  if(!win.open||!window.__grDropdownBeautifyInstance||e.defaultPrevented)return
+  const path=e.composedPath()
+  if(!path.includes(win)||path.includes(layer))return
+  const source=path[0]?.closest?.('select')
+  if(!source||source.matches(':disabled,[multiple],[size]:not([size="1"])'))return
+  const surface=source.closest('dialog[open]')
+  if(!surface||surface!==win&&surface.getRootNode().host?.className!=='mm-editor')return
+  if(e.type==='mousedown'&&e.button!==0)return
+  if(e.type==='keydown'&&![' ','Enter'].includes(e.key))return
+  const rect=source.getBoundingClientRect()
+  if(!rect.width||!rect.height)return
+  if(menu&&anchor===source){
+   reset();e.preventDefault();e.stopPropagation();return
+  }
+  reset();reconcile();mount(surface)
+  const node=make('select')
+  node.tabIndex=-1
+  node.setAttribute('aria-hidden','true')
+  for(const child of source.children)node.append(child.cloneNode(true))
+  node.selectedIndex=source.selectedIndex
+  node.style.cssText='all:initial!important;position:absolute!important;pointer-events:none!important;opacity:0!important;left:'+rect.left+'px!important;top:'+rect.top+'px!important;width:'+rect.width+'px!important;height:'+rect.height+'px!important'
+  layer.append(node)
+  proxy=node;anchor=source
+  const originals=[...source.options]
+  node.addEventListener('input',ev=>ev.stopPropagation())
+  node.addEventListener('change',ev=>{
+   ev.stopPropagation()
+   const opt=originals[node.selectedIndex]
+   if(proxy!==node||!source.isConnected||!source.contains(opt)||source.matches(':disabled')||opt.matches(':disabled'))return
+   source.selectedIndex=opt.index
+   source.dispatchEvent(new Event('input',{bubbles:true}))
+   source.dispatchEvent(new Event('change',{bubbles:true}))
+  })
+  const relay=e.type==='touchend'?new Event('touchend',{bubbles:true,cancelable:true}):new MouseEvent('mousedown',{button:0,bubbles:true,cancelable:true})
+  node.dispatchEvent(relay)
+  menu=layer.querySelector('#gr-global-dropdown-container')
+  if(!menu){reset();return}
+  e.preventDefault();e.stopPropagation()
+  menu.style.pointerEvents='auto'
+  const list=menu.querySelector('.gr-options')
+  if(list){
+   const up=rect.top>innerHeight-rect.bottom&&innerHeight-rect.bottom<350
+   menu.classList.toggle('drop-up',up)
+   list.style.maxHeight=Math.max(0,(up?rect.top:innerHeight-rect.bottom)-12)+'px'
+   list.style.overflowWrap='anywhere'
+   list.style.boxSizing='border-box'
+  }
+ }
+ for(const type of ['mousedown','touchend','keydown'])window.addEventListener(type,forward,{capture:true,passive:false})
+ root.addEventListener('scroll',e=>{if(anchor&&e.target.contains?.(anchor))reset()},true)
+ win.addEventListener('cancel',e=>{if(menu){e.preventDefault();reset()}})
+ window.addEventListener('keydown',e=>{
+  if(menu&&e.key==='Escape'){e.preventDefault();e.stopPropagation();const el=anchor;reset();el?.focus({preventScroll:true})}
+ },true)
+}
+
+async function copyMemoir(text){
+ if(!text){feedback('没有可复制的内容','warning');return}
+ try{
+  if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);feedback('已复制','success');return}
+ }catch{}
+ const box=make('textarea'),prev=panelMount.activeElement
+ box.value=text;box.readOnly=true
+ box.style.cssText='position:fixed;top:0;left:0;opacity:0;pointer-events:none'
+ win.append(box)
+ try{
+  box.focus({preventScroll:true});box.select()
+  if(!document.execCommand('copy'))throw Error()
+  feedback('已复制','success')
+ }catch{feedback('复制失败，请长按选择文字复制','warning')}
+ finally{box.remove();prev?.focus?.({preventScroll:true})}
+}
+function previewCopies(parent,r){
+ const tools=make('div','mm-copy-actions')
+ tools.append(button('复制完整请求',()=>copyMemoir(r.prompt)))
+ if(r.cleaned){
+  const text=()=>r.cleaned.map(m=>m.text).join('\n\n')
+  tools.append(button('复制清洗后正文',()=>copyMemoir(text())))
+ }
+ parent.append(tools)
+ if(r.sequence?.length){
+  const per=fold(parent,'按消息复制 · '+r.sequence.length)
+  for(const [i,m] of r.sequence.entries()){
+   const item=make('div','mm-copy-item')
+   item.append(make('span','',String(i+1)+' · '+m.role+' · '+m.content.length+' 字'),button('复制第 '+(i+1)+' 条',()=>copyMemoir(m.content)))
+   per.append(item)
+  }
+ }
+ parent.append(make('pre','',r.prompt))
+}
+
 const previews=new Map()
 function trialPanel(s,c,plans,rules,epoch){
  const root=card(main,'请求预览与独立试跑','预览只在酒馆本地组装。试跑可关闭拾忆面板，请保持酒馆网页运行。结果确认后才写入。')
@@ -3474,7 +3638,8 @@ function trialPanel(s,c,plans,rules,epoch){
    const box=fold(out,'上次请求预览 · '+rangeLabel(r.start,r.end))
    box.open=state.open!==false
    box.ontoggle=()=>{if(current()&&box.isConnected){state.open=box.open;save()}}
-   box.append(make('p','',r.model+' · '+r.plan+' · 纳入 '+r.included.length+' 楼，排除 '+(r.end-r.start+1-r.included.length)+' 楼。清洗前后 '+r.before+' → '+r.after+' 字，完整提示词约 '+tokenCount(r.prompt)+' Token（粗估）'),make('pre','',r.prompt))
+   box.append(make('p','',r.model+' · '+r.plan+' · 纳入 '+r.included.length+' 楼，排除 '+(r.end-r.start+1-r.included.length)+' 楼。清洗前后 '+r.before+' → '+r.after+' 字，完整提示词约 '+tokenCount(r.prompt)+' Token（粗估）'))
+   previewCopies(box,r)
    fold(box,'请求参数与实际楼号').append(make('pre','',fmt({楼号:r.included,参数:r.params,请求:r.body})))
   }
   const jobBox=make('div')

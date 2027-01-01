@@ -629,3 +629,26 @@ test('Alpha 15 adapts to explicit maximum once via the original task and does no
  const r=await env.generateReply({id:'job',native:{ticket:'test',args:{max_tokens:65536}}})
  assert.equal(r.attempt,2);assert.equal(r.output,'OK')
 })
+
+test('Alpha 16 shared limits survive manual and official edits and preserve zero',()=>{
+ const {env}=fixture()
+ const read=code=>vm.runInNewContext(code,env)
+ assert.equal(read('scoring().tokenLimit'),4000)
+ assert.equal(read('scoring().peopleLimit'),2)
+ assert.equal(read('scoring().limit'),25)
+ assert.equal(read('scoring({tokenLimit:0}).tokenLimit'),0)
+ assert.equal(read('scoring({limit:48}).limit'),48)
+})
+test('Alpha 16 preview copy buttons keep message boundaries and send no model calls',async()=>{
+ const {env,requests}=fixture(),copied=[]
+ env.navigator={clipboard:{writeText:async s=>copied.push(s)}}
+ env.container=new Element()
+ const prompt='[system]\n规则\n\n[user]\n甲\n[user]\n乙'
+ env.result={prompt,sequence:[{role:'system',content:'规则'},{role:'user',content:'甲\n[user]\n乙'}],cleaned:[{text:'甲'},{text:'乙'}]}
+ vm.runInNewContext('previewCopies(container,result)',env)
+ const [tools,parts]=env.container.children
+ const before=requests.length
+ for(const b of [...tools.children,...parts.children.slice(1).map(x=>x.children[1])])await b.onclick()
+ assert.deepEqual(copied,[prompt,'甲\n\n乙','规则','甲\n[user]\n乙'])
+ assert.equal(requests.length,before)
+})
