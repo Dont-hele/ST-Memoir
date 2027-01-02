@@ -677,3 +677,15 @@ test('Alpha 18 counts all admitted details exactly once and reads older recall r
  assert.equal(env.selectionLabel({...old,standalone}),'2 个事件 · 4 条细节（含 3 条独立细节）')
  assert.equal(env.selectionLabel({chosen:[],standalone}),'0 个事件 · 3 条细节（含 3 条独立细节）')
 })
+test('Alpha 19 shows result evidence, weak fallback and detail discounts only on applicable records',()=>{
+ const {env}=fixture()
+ const explain=e=>{
+  const el=new Element()
+  env.explainScore(el,{},{...e,combined:20})
+  return el.children[0].children.map(x=>x.textContent).join(' ')
+ }
+ assert.match(explain({backupBlocked:true}),/保底依据不足/)
+ assert.match(explain({resultMatch:true}),/追问结果/)
+ assert.match(explain({detailDiscount:12.5}),/细节降权 −12.50/)
+ assert.doesNotMatch(explain({}),/保底依据不足|追问结果|细节降权/)
+})

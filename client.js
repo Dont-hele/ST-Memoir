@@ -1,6 +1,6 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.18',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
+const VERSION='0.1.0-alpha.19',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver==='0.1.0-alpha.18'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -1805,7 +1805,7 @@ function scoreEditor(parent,official,seed,onChange){
   }
   for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','正文切片上限',100,1],['tokenLimit','Token 预算',1000000,1],['floor','保底事件',25,1],['peopleLimit','人物保底上限',25,1]])slider(body,label,o,k,max,step,start[k])
   for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询'],['common','通用中文词典']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
-  body.append(make('small','','向量相似度低于设定值时逐渐降低贡献。每段总结正文占一个切片。命中细节默认带上正文，正文名额用完后仍可单独带入达标细节。细节不另限条数，按最终 YAML 合计 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
+  body.append(make('small','','向量相似度低于设定值时逐渐降低贡献。每段总结正文占一个切片。命中细节默认带上正文，正文名额用完后仍可单独带入达标细节。细节不另限条数，按最终 YAML 合计 Token。任一预算为 0 即不注入往事。保底事件最多补到设定数量。缺少具体线索且语义相似度偏低时，允许少选或留空，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
   for(const k of ['E','D']){
    const d=fold(body,(k==='E'?'事件':'细节')+'通道权重'),w=o.weights[k],bar=make('div','mm-stack'),ratio=make('p')
    d.append(bar,ratio)
@@ -1839,6 +1839,9 @@ function explainScore(parent,r,e){
  if(e.note)notes.append(make('p','',e.note))
  if(e.intent)notes.append(make('b','mm-good','覆盖问题 '+e.intent+' · '+r.parts[e.intent-1]))
  for(const [name,values] of [['命中',e.hits],['弱词降权',e.weakHits],['标签',e.evidence],['扩展命中',e.related],['语境线索',e.clues]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
+ if(e.resultMatch)notes.append(make('p','mm-good','追问结果　动作和后果在同一语境中出现'))
+ if(e.backupBlocked)notes.append(make('p','','保底依据不足　分数偏低，缺少具体线索或较强的语义匹配'))
+ if(e.detailDiscount>0)notes.append(make('p','','细节降权 −'+num(e.detailDiscount)+'　其他候选有明确线索，本条仅语义相似'))
  if(e.acts?.length)notes.append(make('p','','动作　'+e.acts.map(x=>x.from+' → '+x.to+(x.secondary?'（次要线索）':'')).join('、')))
  if(e.quoteMatch){
   const {actual,actor,kind}=e.quoteMatch
