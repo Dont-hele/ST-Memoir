@@ -1,6 +1,6 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.19',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
-const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver==='0.1.0-alpha.18'||ver===VERSION
+const VERSION='0.1.0-alpha.19.1',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver==='0.1.0-alpha.18'||ver==='0.1.0-alpha.19'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
 const active=new Map(),sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -75,7 +75,7 @@ function fingerprint(m){
  const id=x+':'+y+':'+t.length
  memo.set(m,{id,name:m.name,user:m.is_user,mes:m.mes});return id
 }
-async function sync(resumeIndex=false){
+async function sync(resumeIndex=false,forGeneration=false){
  const id=identity(),ms=messages()
  if(!ms.length)throw Error('聊天暂无有效楼层，请等待加载完成或先发送消息')
  const legacyFloors=[],codes=[],hashes=[]
@@ -86,7 +86,7 @@ async function sync(resumeIndex=false){
   if(m.is_system&&['ai','user'].includes(source))hidden++
   hashes.push(fingerprint(m));codes.push(sourceCode[source])
  }
- const state=await rpc('syncNative',{...id,native:true,resumeIndex,legacyFloors,hashes,sources:codes.join('')})
+ const state=await rpc('syncNative',{...id,native:true,resumeIndex,forGeneration,legacyFloors,hashes,sources:codes.join('')})
  if(state.first!==0)throw Error('请同步更新拾忆前端和后端')
  state.hidden=hidden
  state.hashes=hashes
@@ -537,9 +537,14 @@ globalThis.stMemoirContext=async(core,size,abort,type)=>{
  cache={}
  if(!ctx().chatMetadata.memoirOn)return
  try{
-  const s=await sync(), c=ctx()
+  const s=await sync(false,true), c=ctx()
   const available=messages().slice(0,type==='swipe'?-1:undefined)
   if(type==='swipe'&&Object.values(s.until).some(x=>x>=available.length))return
+  // Sync first: editing the chat may have invalidated the last summary.
+  if(s.hasMemory===false){
+   if(same(s.chat)&&id===generation)cache={chat:s.chat,table:s.tableOnly||'',yaml:''}
+   return
+  }
   if(!s.queryWindow)throw Error('请更新拾忆后端并重启酒馆，以启用摘要召回')
   const batch=[],left={...s.queryWindow}
   if(s.policies?.query?.user===false)left.user=0
@@ -985,7 +990,13 @@ async function show(which=view,selectedJob){
   }
   const s=await sync(),chat=s.chat,m=ctx().chatMetadata
   if(epoch!==pageId)return
-  if(['record','manualRecall'].includes(which))secondary(main,[['record','召回记录'],['manualRecall','独立测试']],which)
+  if(['record','manualRecall'].includes(which)){
+   secondary(main,[['record','召回记录'],['manualRecall','独立测试']],which)
+   if(s.hasMemory===false){
+    card(main,'暂无可召回的记忆','写入第一条记忆后即可检索。当前状态表仍会正常使用。')
+    return
+   }
+  }
   if(['jobs','logs'].includes(which))secondary(main,[['jobs','批量任务'],['logs','任务日志']],which)
   if(which==='overview')overview(s,m,effective(config,scopes),ver)
   else if(which==='jobs')await jobsPanel(s,effective(config,scopes),epoch)
@@ -1972,6 +1983,9 @@ function laboratory(chat,c,epoch,original){
   try{
    const result=await rpc(real?'trial':'manualRecall',{chat,query:query?.value,opts,replay:replayMode})
    if(epoch!==pageId||id!==seq||!same(chat))return
+   if(result.noMemory){
+    base=last=null;status.textContent='记忆库已清空，已跳过召回。';paint();return
+   }
    if(!replayMode)base=result
    last=result;status.textContent=replayMode?'本地试算完成 · 复用原查询，无新增模型请求':'查询完成'
    paint()

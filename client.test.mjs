@@ -689,3 +689,33 @@ test('Alpha 19 shows result evidence, weak fallback and detail discounts only on
  assert.match(explain({detailDiscount:12.5}),/细节降权 −12.50/)
  assert.doesNotMatch(explain({}),/保底依据不足|追问结果|细节降权/)
 })
+
+test('Empty sync skips query cleaning and recall, preserves table and never reuses the last macro',async()=>{
+ const {env,c,requests,macros,intercept}=fixture()
+ const send=env.fetch
+ let empty=false,table=''
+ env.fetch=async(url,opts)=>{
+  const res=await send(url,opts)
+  if(JSON.parse(opts.body).action==='syncNative'){
+   const s=await res.json()
+   res.json=()=>({...s,hasMemory:!empty,counts:empty?[0,0,1]:s.counts,tableOnly:table,nativeHide:true,until:{small:-1,table:-1}})
+  }
+  return res
+ }
+ const run=async type=>{requests.length=0;await intercept(c.chat,0,null,type);return requests.map(x=>x.action)}
+ assert.deepEqual(await run('normal'),['syncNative','cleanQuery','recall'])
+ assert.equal(macros.memory_recall(),'事件')
+ empty=true
+ assert.deepEqual(await run('normal'),['syncNative'])
+ assert.equal(macros.memory_recall(),'')
+ assert.equal(macros.memory_table(),'')
+ table='时空 · 城中'
+ for(const type of ['normal','swipe','continue']){
+  assert.deepEqual(await run(type),['syncNative'])
+  assert.equal(macros.memory_recall(),'')
+  assert.equal(macros.memory_table(),table)
+ }
+ empty=false
+ assert.deepEqual(await run('normal'),['syncNative','cleanQuery','recall'])
+ assert.equal(macros.memory_recall(),'事件')
+})

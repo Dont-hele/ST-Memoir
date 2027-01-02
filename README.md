@@ -1,6 +1,10 @@
 # 拾忆 · ST-Memoir
 
-SillyTavern 长篇聊天记忆扩展，当前版本 **0.1.0-alpha.19**。这个仓库在酒馆的「扩展 → 安装扩展」里安装，配套的 [ST-Memoir-Server](https://github.com/Dont-hele/ST-Memoir-Server) 安装在酒馆根目录的 `plugins` 下。请同步更新前后端，重启酒馆并刷新页面。
+SillyTavern 长篇聊天记忆扩展，当前版本 **0.1.0-alpha.19.1**。这个仓库在酒馆的「扩展 → 安装扩展」里安装，配套的 [ST-Memoir-Server](https://github.com/Dont-hele/ST-Memoir-Server) 安装在酒馆根目录的 `plugins` 下。请同步更新前后端，重启酒馆并刷新页面。
+
+## Alpha 19.1 · 空库跳过召回
+
+新聊天还没有事件或细节时，正常同步消息楼层，跳过召回查询清洗、向量请求和检索，不生成空召回记录。已有的当前状态表仍可注入，填表和小总结按原计划运行。第一批记忆写入后，下一次生成自动恢复召回。更新前后端后重启酒馆并刷新页面即可。
 
 ## Alpha 19 · 叙述、追问与保底
 
