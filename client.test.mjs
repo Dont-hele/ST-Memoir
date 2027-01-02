@@ -668,3 +668,12 @@ test('Alpha 17 at least one launcher survives damaged preferences and changing c
  assert.equal(read('entryPrefs().float'),true)
  assert.equal(read('entryPrefs().wand'),false)
 })
+
+test('Alpha 18 counts all admitted details exactly once and reads older recall records',()=>{
+ const {env}=fixture()
+ const old={chosen:[{details:[{}]},{details:[]}]}
+ assert.equal(env.selectionLabel(old),'2 个事件 · 1 条细节')
+ const standalone=[{details:[{},{}]},{details:[{}]}]
+ assert.equal(env.selectionLabel({...old,standalone}),'2 个事件 · 4 条细节（含 3 条独立细节）')
+ assert.equal(env.selectionLabel({chosen:[],standalone}),'0 个事件 · 3 条细节（含 3 条独立细节）')
+})

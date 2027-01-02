@@ -1,5 +1,5 @@
 // ST-Memoir | 拾忆
-const VERSION='0.1.0-alpha.17',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
+const VERSION='0.1.0-alpha.18',ctx=()=>SillyTavern.getContext(),fmt=x=>JSON.stringify(x,null,2)
 const compatibleServer=ver=>ver==='0.1.0-alpha.9'||ver==='0.1.0-alpha.10'||ver==='0.1.0-alpha.11'||ver===VERSION
 const names={table:'增量填表',small:'事件与细节',embedding:'向量化'}
 const defaults={D:[25,30,25,20],E:[25,20,35,20]}
@@ -828,7 +828,7 @@ function overview(s,m,config,ver){
   }
   return el
  }
- toggle('memoirOn','启用召回','生成前检索相关往事，事件和细节共用预算')
+ toggle('memoirOn','启用召回','生成前检索相关往事，正文和细节共用 Token 预算')
  const hide=toggle('memoirHide','从 #0 连续隐藏原文',s.nativeHide?'独立于召回，写入酒馆原生隐藏状态':'启用召回后生效',s.nativeHide?'将按小总结进度从 #0 连续隐藏酒馆原文。可在正文隐藏管理中恢复。':'确认启用？')
  const keepBox=make('div','mm-keep')
  const keep=input(keepBox,'保留进度末尾正文（楼）',keepCount(m),'number')
@@ -976,7 +976,7 @@ async function show(which=view,selectedJob){
    async function preview(){
     const r=await rpc('demo',{query:q.value})
     result.replaceChildren()
-    const output=card(result,r.chosen.length+' 个事件 · '+r.chosen.reduce((n,c)=>n+c.details.length,0)+' 条细节','以下是召回宏将提供的 YAML。')
+    const output=card(result,selectionLabel(r),'以下是召回宏将提供的 YAML。')
     output.append(make('pre','',r.yaml||'没有命中'))
     const d=make('details');d.append(make('summary','','查看评分依据'),make('pre','',fmt(r.channels)));output.append(d)
    }
@@ -1498,7 +1498,7 @@ function settings(c,admin){
  const more=fold(card(main),'高级设置','每行一条词典记录，例如 ALIAS|本名|别名 或 RELATION|称呼者|哥哥|姓名。')
  const dict=input(more,'词典',c.dict,'area')
  const locks=input(more,'锁定路径 · 一行一条，例如 人物>姓名>基础信息',c.locks.join('\n'),'area')
- const options=input(more,'评分参数 · 事件和细节共用预算',fmt({min:42,detail:46,sim:.35,limit:25,tokenLimit:4000,peopleLimit:2,floor:3,common:true,graph:true,prf:true,weights:defaults,...c.options}),'area')
+ const options=input(more,'评分参数 · 正文和细节共用 Token 预算',fmt({min:42,detail:46,sim:.35,limit:25,tokenLimit:4000,peopleLimit:2,floor:3,common:true,graph:true,prf:true,weights:defaults,...c.options}),'area')
  const save=button('保存全部连接与参数',async()=>{
   const cfg={profiles:refs.map(r=>r.read()),extra:{},assign:{},dict:dict.value,locks:locks.value.split('\n').filter(Boolean),overrides:{...c.overrides},options:parseJSON(options.value)}
   for(const k in selects){
@@ -1803,9 +1803,9 @@ function scoreEditor(parent,official,seed,onChange){
    reset.setAttribute('aria-label','重置'+label)
    line.append(name,range,num,reset);root.append(line)
   }
-  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','切片上限',100,1],['tokenLimit','Token 预算',1000000,1],['floor','保底事件',25,1],['peopleLimit','人物保底上限',25,1]])slider(body,label,o,k,max,step,start[k])
+  for(const [k,label,max,step] of [['min','事件阈值',100,.1],['detail','细节阈值',100,.1],['sim','向量相似度',1,.01],['limit','正文切片上限',100,1],['tokenLimit','Token 预算',1000000,1],['floor','保底事件',25,1],['peopleLimit','人物保底上限',25,1]])slider(body,label,o,k,max,step,start[k])
   for(const [k,label] of [['graph','关联扩散'],['prf','反馈扩展'],['dual','人物与事件双查询'],['common','通用中文词典']])switchRow(body,label,o[k]).onToggle=v=>{o[k]=v;update()}
-  body.append(make('small','','向量相似度低于设定值时逐渐降低贡献。事件与每条细节各占一个切片，按最终 YAML 估算 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
+  body.append(make('small','','向量相似度低于设定值时逐渐降低贡献。每段总结正文占一个切片。命中细节默认带上正文，正文名额用完后仍可单独带入达标细节。细节不另限条数，按最终 YAML 合计 Token。任一预算为 0 即不注入往事。保底事件仅补正分，人物保底只用于缺少线索的场景，两项可分别设为 0 关闭。'))
   for(const k of ['E','D']){
    const d=fold(body,(k==='E'?'事件':'细节')+'通道权重'),w=o.weights[k],bar=make('div','mm-stack'),ratio=make('p')
    d.append(bar,ratio)
@@ -1827,13 +1827,27 @@ function scoreEditor(parent,official,seed,onChange){
 }
 const tokenCount=s=>Math.ceil((s.match(/[\u3000-\u9fff]/g)||[]).length*.75+s.length/4)
 const channelNames=['Tag 向量','Tag BM25','正文向量','正文 BM25']
+function detailCount(groups){return (groups||[]).reduce((n,c)=>n+c.details.length,0)}
+function selectionLabel(r){
+ const alone=detailCount(r.standalone)
+ return r.chosen.length+' 个事件 · '+(detailCount(r.chosen)+alone)+' 条细节'+(alone?'（含 '+alone+' 条独立细节）':'')
+}
 function explainScore(parent,r,e){
  const num=x=>x==null?'未使用':Number(x).toFixed(2)
  const notes=make('div','mm-explain')
  if(e.coverageBonus||e.consensus||e.adjustment)notes.append(make('p','','主题覆盖 +'+num(e.coverageBonus||0)+'　通道一致 +'+num(e.consensus||0)+'　语境 '+num(e.adjustment||0)))
  if(e.note)notes.append(make('p','',e.note))
  if(e.intent)notes.append(make('b','mm-good','覆盖问题 '+e.intent+' · '+r.parts[e.intent-1]))
- for(const [name,values] of [['命中',e.hits],['标签',e.evidence],['扩展命中',e.related],['语境线索',e.clues]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
+ for(const [name,values] of [['命中',e.hits],['弱词降权',e.weakHits],['标签',e.evidence],['扩展命中',e.related],['语境线索',e.clues]])if(values?.length)notes.append(make('p','',name+'　'+values.join('、')))
+ if(e.acts?.length)notes.append(make('p','','动作　'+e.acts.map(x=>x.from+' → '+x.to+(x.secondary?'（次要线索）':'')).join('、')))
+ if(e.quoteMatch){
+  const {actual,actor,kind}=e.quoteMatch
+  notes.append(make('p','','引语　'+(actual.actor||'说话人待定')+' '+(actor>0?'+':'')+actor+'　意图 '+(actual.kind||'待定')+' +'+kind))
+ }
+ if(e.attributePoints||e.stage)notes.append(make('p','','属性线索 '+num(e.attributePoints)+'　阶段 '+(e.stage>0?'相符':e.stage<0?'不符':'未确定')))
+ if(e.expansionGain)notes.append(make('p','','扩展候选增益 '+num(e.expansionGain)+'，与其他匹配增益取最大值 '+num(e.gain)))
+ if(e.trusted!=null&&e.trusted<e.base)notes.append(make('p','','语义校准后基础分 '+num(e.trusted)))
+ if(e.inherited)notes.append(make('p','','正文带入前独立分 '+num(e.independentScore)))
  const kinds=e.parent?'D':'E',actual=e.actual??r.effective?.[kinds]
  if(e.combined!=null)notes.prepend(make('p','mm-good','基础检索 '+num(e.base)+'　综合相关性 '+num(e.combined)+'　最终入选评分 '+num(e.final??e.score)))
  for(const [i,name] of channelNames.entries()){
@@ -1844,7 +1858,7 @@ function explainScore(parent,r,e){
   const trace=e.traces?.[name]
   if(trace){
    const position=(value,rank)=>num(value)+(rank?' · 第 '+rank+' 名':'')
-   notes.append(make('small','','完整 '+position(trace.full,trace.fullRank)+(trace.focus==null?'':'　去人物 '+position(trace.focus,trace.focusRank))+(trace.attenuation<1?'　衰减后保留 '+num(trace.attenuation*100)+'%':'')))
+   notes.append(make('small','','完整 '+position(trace.full,trace.fullRank)+(trace.focus==null?'':'　去人物 '+position(trace.focus,trace.focusRank))+(trace.trust!=null&&trace.focus!=null?'　完整查询可信度 '+num(trace.trust*100)+'%':'')+(trace.attenuation<1?'　衰减后保留 '+num(trace.attenuation*100)+'%':'')))
   }
  }
  if(e.combined!=null){
@@ -1861,10 +1875,10 @@ function lazyScore(panel,r,e){
 }
 function rankPanel(parent,r,base){
  const entries=x=>[...x.chosen,...x.skipped],earlier=new Map(entries(base).map((e,i)=>[e.id,{e,i}]))
- const n=x=>x.chosen.reduce((s,e)=>s+e.details.length,0),delta=x=>(x>0?'+':'')+x
- const info=card(parent,'入选 '+r.chosen.length+' 个事件 · '+n(r)+' 条细节',r.query+' · '+(r.ms!=null?r.ms+' ms · ':'')+(r.vector===false?'关键词与结构化检索':r.dual?'双查询向量':r.vector?'使用查询向量':'召回记录'))
+ const n=x=>detailCount(x.chosen)+detailCount(x.standalone),delta=x=>(x>0?'+':'')+x
+ const info=card(parent,'入选 '+selectionLabel(r),r.query+' · '+(r.ms!=null?r.ms+' ms · ':'')+(r.vector===false?'关键词与结构化检索':r.dual?'双查询向量':r.vector?'使用查询向量':'召回记录'))
  info.append(make('p','',(r.events!=null?'记忆库 '+r.events+' 个事件 · '+r.details+' 条细节 · ':'')+'候选 '+r.candidateCount+' 条 · YAML 约 '+tokenCount(r.yaml)+' Token'))
- if(r.budget)info.append(make('small','','切片 '+r.budget.slices+' / '+r.budget.limit+'　·　预计 Token '+r.budget.tokens+' / '+r.budget.tokenLimit))
+ if(r.budget)info.append(make('small','',(r.standalone?'正文切片 ':'切片 ')+r.budget.slices+' / '+r.budget.limit+'　·　预计 Token '+r.budget.tokens+' / '+r.budget.tokenLimit))
  if(r!==base)info.append(make('p','','相较首次结果　事件 '+delta(r.chosen.length-base.chosen.length)+'　细节 '+delta(n(r)-n(base))+'　Token '+delta(tokenCount(r.yaml)-tokenCount(base.yaml))))
  if(r.warning)info.append(make('p','warn',r.warning))
  const count=r.chosen.filter(x=>x.fallback).length
@@ -1878,6 +1892,14 @@ function rankPanel(parent,r,base){
  for(const [type,w] of Object.entries(r.effective||{}))steps.append(make('p','',(type==='E'?'事件':'细节')+'查询权重　'+w.map((v,i)=>channelNames[i]+' '+v.toFixed(1)+'%').join(' · ')))
  if(r.times)steps.append(make('small','',Object.entries(r.times).map(([k,n])=>k+' '+n.toFixed(1)+' ms').join(' · ')))
  fold(info,'召回宏预览').append(make('pre','',r.yaml||'没有入选事件'))
+ if(r.standalone?.length){
+  const group=card(parent,'独立细节 · '+detailCount(r.standalone)+' 条','以下细节已单独注入，所属事件的总结正文未注入。')
+  for(const e of r.standalone)for(const d of e.details){
+   const p=fold(group,sourceLabel(e.item)+' · '+d.content.slice(0,44))
+   p.append(make('p','mm-good',d.content))
+   lazyScore(p,r,{...d,parent:e.id})
+  }
+ }
  const hits=card(parent,'事件排名'),filters=make('div','mm-sub'),list=make('div')
  hits.append(filters,list)
  function render(mode){
@@ -1902,7 +1924,7 @@ function rankPanel(parent,r,base){
  const scores=card(parent,'四路候选 · 前 100 条','展开查看原始分、名次和本轮实际权重。')
  for(const e of r.channels){
   const item=fold(scores,(e.parent?'细节':'事件')+' · '+e.reason+' · '+e.content.slice(0,44))
-  item.firstElementChild.className=e.reason==='入选'?'mm-good':'mm-muted'
+  item.firstElementChild.className=['入选','独立入选'].includes(e.reason)?'mm-good':'mm-muted'
   lazyScore(item,r,e)
  }
  if(r.expanded?.length)fold(scores,'反馈扩展词').append(make('p','',r.expanded.map(x=>x[0]).join('、')))
